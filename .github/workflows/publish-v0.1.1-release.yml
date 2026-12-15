@@ -1,0 +1,26 @@
+name: Publish v0.1.1 GitHub Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/publish-v0.1.1-release.yml
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view v0.1.1 >/dev/null 2>&1; then
+            echo "Release v0.1.1 already exists"
+          else
+            gh release create v0.1.1 --title "v0.1.1" --notes "恢复规则字段说明性标签，兼容未打 dashboard 补丁的官方界面。"
+          fi
