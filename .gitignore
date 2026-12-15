@@ -1,0 +1,11 @@
+config.toml
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+tests/__pycache__/
+*.log
+logs/
+
+.DS_Store
+Thumbs.db

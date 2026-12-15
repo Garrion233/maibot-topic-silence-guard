@@ -1,0 +1,45 @@
+{
+  "manifest_version": 2,
+  "id": "github.garrion233.topic-silence-guard",
+  "version": "0.1.0",
+  "name": "话题触发静默 | Topic Silence Guard",
+  "description": "聊到指定话题时，让麦麦回一句，并暂时不理触发者。",
+  "author": {
+    "name": "Garrion233",
+    "url": "https://github.com/Garrion233"
+  },
+  "license": "MIT",
+  "urls": {
+    "repository": "https://github.com/Garrion233/maibot-topic-silence-guard",
+    "homepage": "https://github.com/Garrion233/maibot-topic-silence-guard",
+    "documentation": "https://github.com/Garrion233/maibot-topic-silence-guard/blob/main/README.md",
+    "issues": "https://github.com/Garrion233/maibot-topic-silence-guard/issues"
+  },
+  "host_application": {
+    "min_version": "1.4.11",
+    "max_version": "1.4.99"
+  },
+  "sdk": {
+    "min_version": "2.24.0",
+    "max_version": "2.99.99"
+  },
+  "dependencies": [],
+  "capabilities": [
+    "send.text",
+    "config.get",
+    "send.hybrid"
+  ],
+  "i18n": {
+    "default_locale": "zh-CN",
+    "supported_locales": [
+      "zh-CN"
+    ]
+  },
+  "plugin_type": "automation",
+  "display": {
+    "icon": {
+      "type": "local",
+      "value": "icon.png"
+    }
+  }
+}
