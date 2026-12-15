@@ -326,7 +326,7 @@ class TopicSilenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("reply_text", fields)
         self.assertIn("reply_image_files", fields)
         self.assertNotIn("reply_image_paths", fields)
-        self.assertEqual(fields["reply_image_files"]["label"], "固定回复图片文件")
+        self.assertIn("media", fields["reply_image_files"]["label"])
         self.assertIn("media", fields["reply_image_files"]["hint"])
         self.assertEqual(fields["reply_image_files"]["media_dir"], str(tsg.MEDIA_DIR.resolve()))
         self.assertEqual(schema["sections"]["plugin"]["fields"]["config_version"]["disabled"], True)

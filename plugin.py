@@ -239,12 +239,12 @@ class TopicRule(PluginConfigBase):
     id: str = Field(
         default="",
         description="规则唯一 ID（必填，rules 中不可重复）。",
-        json_schema_extra={'label': '规则 ID', 'hint': '程序用来区分规则的唯一标识；可用字母、数字和短横线，例如 stop-topic。', 'placeholder': '例如：stop-topic'},
+        json_schema_extra={'label': '规则 ID（唯一标识，不重复）', 'hint': '程序用来区分规则的唯一标识；可用字母、数字和短横线，例如 stop-topic。', 'placeholder': '例如：stop-topic'},
     )
     name: str = Field(
         default="",
         description="规则显示名（可选）。",
-        json_schema_extra={'label': '规则名称', 'hint': '给这条规则看的名字，只用于识别，不参与匹配。'},
+        json_schema_extra={'label': '规则名称（只给自己看）', 'hint': '给这条规则看的名字，只用于识别，不参与匹配。'},
     )
     enabled: bool = Field(
         default=False,
@@ -254,46 +254,46 @@ class TopicRule(PluginConfigBase):
     keywords: List[str] = Field(
         default_factory=list,
         description="关键词列表；命中任意一条即触发。",
-        json_schema_extra={'label': '关键词', 'hint': '消息包含任意一个词就算命中；可添加多个，不填则只按正则匹配。', 'placeholder': '输入关键词后回车，例如：原*'},
+        json_schema_extra={'label': '关键词（消息包含任一即命中）', 'hint': '消息包含任意一个词就算命中；可添加多个，不填则只按正则匹配。', 'placeholder': '输入关键词后回车，例如：原*'},
     )
     regexes: List[str] = Field(
         default_factory=list,
         description="正则表达式列表；命中任意一条即触发。",
-        json_schema_extra={'label': '正则表达式', 'hint': '不懂正则就留空；任意一条匹配即命中。', 'placeholder': '例如：原*|崩坏*'},
+        json_schema_extra={'label': '正则表达式（高级，不会可留空）', 'hint': '不懂正则就留空；任意一条匹配即命中。', 'placeholder': '例如：原*|崩坏*'},
     )
     case_sensitive: bool = Field(
         default=False,
         description="关键词/正则是否区分大小写。",
-        json_schema_extra={'label': '区分大小写', 'hint': '只影响关键词和正则；普通中文话题无需开启。'},
+        json_schema_extra={'label': '区分大小写（一般关闭）', 'hint': '只影响关键词和正则；普通中文话题无需开启。'},
     )
     reply_text: str = Field(
         default="",
         description="命中后发送的固定文本；仅图片时可为空。",
-        json_schema_extra={'label': '固定回复文本', 'hint': '命中后发送的话；只发图片时可以留空。', 'placeholder': '例如：哒呗'},
+        json_schema_extra={'label': '固定回复文本（只发图片可留空）', 'hint': '命中后发送的话；只发图片时可以留空。', 'placeholder': '例如：哒呗'},
     )
     reply_image_files: List[str] = Field(
         default_factory=list,
         description="插件 media 目录内的相对文件名或子目录相对路径（PNG/JPG/JPEG/GIF；最多 8 张，每张 ≤10MB）；禁止绝对路径、盘符、.. 或符号链接；按列表顺序发送。",
-        json_schema_extra={'label': '固定回复图片文件', 'hint': '把图片/GIF 放进本插件目录的 media 文件夹，这里填文件名，例如 stop.gif 或 memes/a.png；支持 PNG/JPG/JPEG/GIF。', 'placeholder': '例如：stop.gif 或 memes/happy.png'},
+        json_schema_extra={'label': '固定回复图片文件（相对插件 media 文件夹）', 'hint': '把图片/GIF 放进本插件目录的 media 文件夹，这里填文件名，例如 stop.gif 或 memes/a.png；支持 PNG/JPG/JPEG/GIF。', 'placeholder': '例如：stop.gif 或 memes/happy.png'},
     )
     reply_image_base64: List[str] = Field(
         default_factory=list,
         description="可选：data:image/...;base64,... 或裸 base64 / base64://；图片格式 PNG/JPG/JPEG/GIF；按列表顺序发送。",
-        json_schema_extra={'label': '图片 Base64（可选）', 'hint': '不想放文件时才用：可填 data:image/...;base64,... 或纯 base64；一般建议把图片放进 media 文件夹。'},
+        json_schema_extra={'label': '图片 Base64（高级，通常用 media 文件即可）', 'hint': '不想放文件时才用：可填 data:image/...;base64,... 或纯 base64；一般建议把图片放进 media 文件夹。'},
     )
     trigger_probability_percent: int = Field(
         default=100,
         ge=0,
         le=100,
         description="规则命中后触发概率，单位为百分比（0-100，默认 100）。未命中概率时不 abort、不回复、不静默，也不再尝试后续规则。",
-        json_schema_extra={'label': '触发概率（%）', 'hint': '每次话题命中后，按此概率决定是否触发（0–100）；例如 30 约三成。没中时麦麦照常继续回复，也不会再匹配后面的规则~'},
+        json_schema_extra={'label': '触发概率 %（0–100，每次命中后随机）', 'hint': '每次话题命中后，按此概率决定是否触发（0–100）；例如 30 约三成。没中时麦麦照常继续回复，也不会再匹配后面的规则~'},
     )
     silence_seconds: int = Field(
         default=600,
         ge=1,
         le=MAX_SILENCE_SECONDS,
         description="触发者静默时长（秒），范围 1 秒到 30 天。",
-        json_schema_extra={'label': '静默时长（秒）', 'hint': '命中后忽略该用户消息的时间；例如 600 秒 = 10 分钟，最长 30 天，最短 1 秒。'},
+        json_schema_extra={'label': '静默时长 秒（例如 600=10 分钟）', 'hint': '命中后忽略该用户消息的时间；例如 600 秒 = 10 分钟，最长 30 天，最短 1 秒。'},
     )
 
     @field_validator("id", "reply_text", mode="before")
