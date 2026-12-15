@@ -1,0 +1,148 @@
+name: Create backlog issues
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/create-backlog-issues.yml
+
+permissions:
+  issues: write
+
+jobs:
+  create:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create backlog issues
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/trial.md <<'EOF'
+          ## 背景
+          
+          目前写关键词/正则、概率和静默时长后，只能保存再拿真实消息验证。正则写错或概率不符合预期时，排查成本比较高。
+          
+          ## 希望
+          
+          在配置页提供一个“试运行”入口：输入一条消息（可选发送者/会话），只读显示这次匹配过程：
+          
+          - 按顺序命中了哪条启用规则；
+          - 关键词/正则哪一项命中；
+          - 触发概率是否命中；
+          - 是否发送回复、静默多久；
+          - 是否因为管理员/操作员完全放行；
+          - 概率没中时“不再继续匹配后续规则”的结果。
+          
+          ## 约束
+          
+          - 试运行不得发送真实消息、写静默名单、修改状态或写入去重记录。
+          - 不影响正式运行状态。
+          
+          ## 可以一起考虑
+          
+          - 规则复制、导入/导出 JSON；
+          - 正则表达式语法即时校验。
+          
+          EOF
+          gh issue create --title "规则试运行：输入一条消息，预览命中与处理结果" --body-file /tmp/trial.md
+          cat > /tmp/scope.md <<'EOF'
+          ## 背景
+          
+          目前关键词/正则规则没有会话范围字段，会参与所有会话的匹配；只有静默范围能选「仅当前会话」/「该用户的所有会话」。想让规则只在某些群或私聊生效时，没有配置入口。
+          
+          ## 希望
+          
+          - 为每条规则增加可选的会话范围：限定群聊/私聊、指定会话或会话列表；
+          - 默认（不填）保持当前行为：所有会话都参与匹配；
+          - 配置页能选择或搜索会话，保存时校验格式；
+          - 试运行/命中预览里显示“因为会话范围不匹配而跳过”。
+          
+          ## 兼容性
+          
+          - 旧配置无需迁移，未填写范围时行为不变。
+          
+          EOF
+          gh issue create --title "为每条规则增加会话范围（群聊/私聊）" --body-file /tmp/scope.md
+          cat > /tmp/fallthrough.md <<'EOF'
+          ## 背景
+          
+          当前行为是：从上到下匹配，第一条启用且命中的规则生效；如果这条规则的概率没中，就直接结束，不再尝试后续规则。这个行为已经写进 README，对多数场景简单可预测。
+          
+          但有些场景会希望“这条规则概率没中，就试试下一条能兜底的规则”。
+          
+          ## 建议
+          
+          - 增加一个可选开关（全局或每条规则），例如「概率未命中后继续匹配后续规则」；
+          - 默认关闭，保持现有行为与旧配置兼容；
+          - 开启时明确限制继续匹配的顺序和停止条件，避免规则间递归/循环；
+          - 在配置页 hint、README 和试运行结果里说清当前处于哪种语义。
+          
+          ## 备注
+          
+          这是一个偏设计取舍的增强，需要先确认是否值得增加复杂度。
+          
+          EOF
+          gh issue create --title "概率未命中时是否继续尝试后续规则（可选）" --body-file /tmp/fallthrough.md
+          cat > /tmp/list.md <<'EOF'
+          ## 背景
+          
+          目前管理员通过 `/tsg list` 和 `/tsg unmute <QQ号>` 查看/解除静默，缺少集中视图和触发记录。
+          
+          ## 希望
+          
+          - 在插件 WebUI 页面显示当前静默名单：用户、会话/范围、来源规则、开始时间、到期时间（倒计时）；
+          - 支持单个/批量解除静默，解除前确认；
+          - 可选展示最近触发记录：规则名、是否发送成功、静默时长、是否被概率/权限跳过；
+          - 仅管理员/操作员可见可操作，记录里避免暴露不必要的隐私信息；
+          - 沿用现有状态文件，不写 Quiet Users 的状态。
+          
+          ## 价值
+          
+          降低“为什么没触发/为什么被静默/什么时候恢复”的排查成本。
+          
+          EOF
+          gh issue create --title "静默名单可视化管理与触发审计" --body-file /tmp/list.md
+          cat > /tmp/upstream.md <<'EOF'
+          ## 背景
+          
+          话题静默插件目前依赖的以下配置页改进，是在本机 MaiBot 1.4.11 的 dashboard 源码/构建产物里做的，并不在插件仓库里：
+          
+          - 规则数组对象 `item_fields` 的 `hint` 可显示（标签旁信息图标）；
+          - 数值字段（有 min/max 的滑块）旁提供可直接输入的数字框；
+          - `plugin.config_version` 以 disabled 只读显示（取消硬编码过滤）；
+          - InfoTooltip 支持可交互内容（点击 media 路径复制）。
+          
+          这些改动在 MaiBot 升级 dashboard 后可能被覆盖。
+          
+          ## 计划
+          
+          - 先不急着提 PR；等维护者/上游对需求方向有回应后再做。
+          - 上游目标：`Mai-with-u/MaiBot` 的 `dashboard/`（不要发到已归档的 `MaiBot-Dashboard`）；`item_fields.hint` 的透传在 `Mai-with-u/maibot-plugin-sdk`。
+          - 倾向拆成单独的 feature issue：数组对象字段 hint；滑块旁数字输入框；其余按反馈决定。
+          
+          ## 价值
+          
+          避免升级后配置体验回落，也把目前插件里的临时 workaround 变成可维护的上游能力。
+          
+          EOF
+          gh issue create --title "跟进 dashboard 配置页补丁上游化（暂缓）" --body-file /tmp/upstream.md
+          cat > /tmp/migration.md <<'EOF'
+          ## 背景
+          
+          上传仓库的插件 ID 已规范为 `github.garrion233.topic-silence-guard`，而当前本地/生产实例仍使用旧 ID `local.topic-silence-guard`。从插件中心安装新 ID 后，既有规则配置和静默状态所在路径可能不会自动复用。
+          
+          ## 希望
+          
+          - 写清楚旧 ID 到新 ID 的数据/配置路径对应关系；
+          - 提供可选的一次性迁移步骤或脚本，支持导入旧 `config.toml` 和必要的静默状态；
+          - 迁移前备份，失败可回退；
+          - 在 README 或发布说明中提示从本地版切换到插件中心版的用户。
+          
+          ## 备注
+          
+          不是上传前的阻塞项，作为后续迁移体验改进。
+          
+          EOF
+          gh issue create --title "local.* → github.* 的配置/状态迁移指引或工具" --body-file /tmp/migration.md
