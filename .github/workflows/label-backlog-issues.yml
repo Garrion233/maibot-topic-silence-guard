@@ -1,0 +1,32 @@
+name: Label backlog issues
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/label-backlog-issues.yml
+
+permissions:
+  issues: write
+
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create labels and apply them
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh label create "规则能力" --color "0052CC" --description "规则编写、概率与作用域相关的能力改进" --force
+          gh label create "管理体验" --color "5319E7" --description "静默名单、触发审计与管理员操作体验" --force
+          gh label create "上游化" --color "0E8A16" --description "需要上游 MaiBot / dashboard / SDK 的配合或跟进" --force
+          gh label create "迁移" --color "FBCA04" --description "从本地插件版本迁移到插件中心版本" --force
+          gh label create "重点" --color "B60205" --description "优先考虑的方向" --force
+          gh issue edit 1 --add-label "规则能力,重点"
+          gh issue edit 2 --add-label "规则能力,重点"
+          gh issue edit 3 --add-label "规则能力"
+          gh issue edit 4 --add-label "管理体验,重点"
+          gh issue edit 5 --add-label "上游化"
+          gh issue edit 6 --add-label "迁移"
