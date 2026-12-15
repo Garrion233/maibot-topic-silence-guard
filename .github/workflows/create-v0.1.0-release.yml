@@ -1,0 +1,24 @@
+name: Publish v0.1.0 GitHub Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/create-v0.1.0-release.yml
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view v0.1.0 >/dev/null 2>&1; then
+            echo "Release v0.1.0 already exists"
+          else
+            gh release create v0.1.0 --title "v0.1.0" --notes "话题触发静默插件 v0.1.0 首次发布。"
+          fi
