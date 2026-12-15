@@ -1,0 +1,26 @@
+name: Rename backlog labels to English
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/rename-backlog-labels.yml
+
+permissions:
+  issues: write
+
+jobs:
+  rename:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Rename labels
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh label edit "规则能力" --name "rule enhancements" --description "Rule authoring, matching and scope improvements"
+          gh label edit "管理体验" --name "admin experience" --description "Silence list, audit and admin controls"
+          gh label edit "上游化" --name "upstream" --description "Needs upstream MaiBot / dashboard / SDK follow-up"
+          gh label edit "迁移" --name "migration" --description "Migrating from the local plugin ID to the plugin-center version"
+          gh label edit "重点" --name "priority" --description "High-priority direction"
