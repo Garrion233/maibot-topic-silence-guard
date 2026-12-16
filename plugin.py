@@ -251,6 +251,11 @@ class TopicRule(PluginConfigBase):
         description="是否启用这条规则。",
         json_schema_extra={'label': '启用这条规则', 'hint': '关闭后这条规则不参与匹配。'},
     )
+    scope_chat_types: List[Literal["群聊", "私聊"]] = Field(
+        default_factory=list,
+        description="规则在哪些会话类型里参与匹配：群聊、私聊；留空表示全部。只影响匹配，不是静默范围。",
+        json_schema_extra={'label': '生效会话类型（只在这些类型里匹配，不选=全部）', 'hint': '触发前的匹配范围，不是「静默范围」；可多选群聊或私聊，不选=两种都匹配。选择框里的搜索只用来筛选项。'},
+    )
     keywords: List[str] = Field(
         default_factory=list,
         description="关键词列表；命中任意一条即触发。",
@@ -397,7 +402,7 @@ class TopicSilenceConfig(PluginConfigBase):
     rules: List[TopicRule] = Field(
         default_factory=list,
         description="话题规则；按配置顺序，第一条命中的启用规则生效。",
-        json_schema_extra={'label': '话题规则', 'hint': '从上到下匹配；第一条启用且命中的规则生效。概率未命中时麦麦正常继续，不会再试后面的规则；管理员/操作员不受影响。', 'max_items': MAX_RULES},
+        json_schema_extra={'label': '话题规则', 'hint': '从上到下匹配；第一条启用且命中的规则生效。概率未命中时麦麦正常继续，不会再试后面的规则；管理员/操作员不受影响。「生效会话类型」只筛选这条规则在哪些会话里参与匹配，与「静默范围」无关；不选=群聊、私聊都匹配。下拉框的搜索只用于筛选项。', 'max_items': MAX_RULES},
     )
 
     @model_validator(mode="after")
@@ -451,7 +456,9 @@ class TopicSilenceGuard(MaiBotPlugin):
                 if isinstance(hint, str) and hint:
                     item_fields[name]["hint"] = hint
         if isinstance(item_fields.get("reply_image_files"), dict):
-            item_fields["reply_image_files"]["media_dir"] = str(MEDIA_DIR.resolve())
+            media_dir = str(MEDIA_DIR.resolve())
+            item_fields["reply_image_files"]["media_dir"] = media_dir
+            item_fields["reply_image_files"]["label"] = f"固定回复图片文件（图片放 {media_dir}，这里填文件名）"
         return schema
 
     def __init__(self) -> None:
@@ -520,10 +527,13 @@ class TopicSilenceGuard(MaiBotPlugin):
             compiled.append(_CompiledRule(rule, keywords, tuple(regexes), rule.case_sensitive))
         self._compiled_rules = compiled
 
-    def _match_rule(self, text: str) -> Optional[_CompiledRule]:
+    def _match_rule(self, text: str, chat_type: str) -> Optional[_CompiledRule]:
         if not text.strip():
             return None
         for compiled in self._compiled_rules:
+            allowed_chat_types = compiled.rule.scope_chat_types
+            if allowed_chat_types and chat_type not in allowed_chat_types:
+                continue
             haystack = text if compiled.case_sensitive else text.lower()
             if any(keyword in haystack for keyword in compiled.keywords):
                 return compiled
@@ -940,7 +950,8 @@ class TopicSilenceGuard(MaiBotPlugin):
             return {"action": "abort", "custom_result": {"reason": "quiet_users_active"}}
 
         text = self._extract_text(message)
-        compiled = self._match_rule(text)
+        chat_type = "群聊" if group_id else "私聊"
+        compiled = self._match_rule(text, chat_type)
         if compiled is None:
             return None
         rule = compiled.rule

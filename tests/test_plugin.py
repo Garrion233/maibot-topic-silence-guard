@@ -178,6 +178,47 @@ class TopicSilenceTests(unittest.IsolatedAsyncioTestCase):
         await self.plugin.filter_message(make_message())
         self.assertEqual(self.send.calls, [("first", "s1")])
 
+    async def test_chat_type_scope_limits_rule_to_group_or_private(self):
+        rules = [
+            {"id": "group-only", "enabled": True, "scope_chat_types": ["群聊"], "keywords": ["测试话题"], "reply_text": "群聊限定", "silence_seconds": 60},
+            {"id": "private-only", "enabled": True, "scope_chat_types": ["私聊"], "keywords": ["测试话题"], "reply_text": "私聊限定", "silence_seconds": 60},
+        ]
+        self.plugin.set_plugin_config(make_config(rules=rules).model_dump())
+        await self.plugin.on_config_update("self", {}, "0.1.0")
+        group_result = await self.plugin.filter_message(make_message(text="测试话题", message_id="g-scope-1", user_id="1001", session_id="s1", group_id="g1"))
+        self.assertEqual(group_result["action"], "abort")
+        self.assertEqual(self.send.calls, [("群聊限定", "s1")])
+        private_result = await self.plugin.filter_message(make_message(text="测试话题", message_id="p-scope-1", user_id="1002", session_id="s2", group_id=None))
+        self.assertEqual(private_result["action"], "abort")
+        self.assertEqual(self.send.calls[-1], ("私聊限定", "s2"))
+
+    async def test_chat_type_scope_unspecified_matches_group_and_private(self):
+        await self.plugin.filter_message(make_message(text="测试话题", message_id="g-default-1", session_id="s1"))
+        self.assertEqual(self.send.calls[-1], ("这个话题先停一下。", "s1"))
+        result = await self.plugin.filter_message(make_message(text="测试话题", message_id="p-default-1", user_id="1002", session_id="s2", group_id=None))
+        self.assertEqual(result["action"], "abort")
+        self.assertEqual(self.send.calls[-1], ("这个话题先停一下。", "s2"))
+
+    async def test_chat_type_scope_skips_out_of_scope_rule_and_tries_next(self):
+        rules = [
+            {"id": "private-first", "enabled": True, "scope_chat_types": ["私聊"], "keywords": ["测试话题"], "reply_text": "私聊优先", "silence_seconds": 60},
+            {"id": "all", "enabled": True, "keywords": ["测试话题"], "reply_text": "通用兜底", "silence_seconds": 60},
+        ]
+        self.plugin.set_plugin_config(make_config(rules=rules).model_dump())
+        await self.plugin.on_config_update("self", {}, "0.1.0")
+        result = await self.plugin.filter_message(make_message(text="测试话题", message_id="g-fallback-1"))
+        self.assertEqual(result["action"], "abort")
+        self.assertEqual(self.send.calls, [("通用兜底", "s1")])
+
+    async def test_chat_type_scope_schema_choices_and_invalid_value(self):
+        schema = tsg.TopicSilenceGuard().get_webui_config_schema(plugin_id="local.topic-silence-guard")
+        field = schema["sections"]["general"]["fields"]["rules"]["item_fields"]["scope_chat_types"]
+        self.assertEqual(field["choices"], ["群聊", "私聊"])
+        self.assertTrue(field.get("multiple"))
+        self.assertEqual(field["default"], [])
+        with self.assertRaises(Exception):
+            make_config(rules=[{"id": "bad-scope", "enabled": True, "scope_chat_types": ["频道"], "keywords": ["测试话题"], "reply_text": "bad"}])
+
     async def test_active_silence_blocks_without_reply_and_only_same_session(self):
         await self.plugin.filter_message(make_message(text="测试话题", message_id="m1", session_id="s1"))
         self.send.calls.clear()
@@ -329,12 +370,15 @@ class TopicSilenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("media", fields["reply_image_files"]["label"])
         self.assertIn("media", fields["reply_image_files"]["hint"])
         self.assertEqual(fields["reply_image_files"]["media_dir"], str(tsg.MEDIA_DIR.resolve()))
+        self.assertIn(str(tsg.MEDIA_DIR.resolve()), fields["reply_image_files"]["label"])
         self.assertEqual(schema["sections"]["plugin"]["fields"]["config_version"]["disabled"], True)
         self.assertEqual(fields["trigger_probability_percent"]["min"], 0)
         self.assertEqual(fields["trigger_probability_percent"]["max"], 100)
         self.assertEqual(fields["silence_seconds"]["min"], 1)
         self.assertEqual(fields["silence_seconds"]["max"], tsg.MAX_SILENCE_SECONDS)
         self.assertEqual(schema["sections"]["settings"]["fields"]["silence_scope"]["choices"], ["session", "global"])
+
+        self.assertEqual(schema["sections"]["general"]["fields"]["rules"]["item_fields"]["scope_chat_types"]["choices"], ["群聊", "私聊"])
 
 
     async def test_probability_zero_never_triggers_and_does_not_try_later_rule(self):
