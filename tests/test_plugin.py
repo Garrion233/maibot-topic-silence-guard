@@ -359,7 +359,8 @@ class TopicSilenceTests(unittest.IsolatedAsyncioTestCase):
                 tsg.TopicSilenceConfig.model_validate(item)
 
     async def test_config_schema_has_array_object_rules(self):
-        schema = tsg.TopicSilenceGuard().get_webui_config_schema(plugin_id="local.topic-silence-guard")
+        with patch.object(tsg, "_dashboard_supports_field_hints", return_value=True):
+            schema = tsg.TopicSilenceGuard().get_webui_config_schema(plugin_id="local.topic-silence-guard")
         rules = schema["sections"]["general"]["fields"]["rules"]
         self.assertEqual(rules["type"], "array")
         self.assertEqual(rules["item_type"], "object")
@@ -367,21 +368,60 @@ class TopicSilenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("reply_text", fields)
         self.assertIn("reply_image_files", fields)
         self.assertNotIn("reply_image_paths", fields)
-        self.assertIn("media", fields["reply_image_files"]["label"])
+        self.assertEqual(fields["reply_image_files"]["label"], "固定回复图片文件")
         self.assertIn("media", fields["reply_image_files"]["hint"])
-        self.assertEqual(fields["reply_image_files"]["media_dir"], str(tsg.MEDIA_DIR.resolve()))
-        self.assertIn(str(tsg.MEDIA_DIR.resolve()), fields["reply_image_files"]["label"])
-        self.assertEqual(schema["sections"]["plugin"]["fields"]["config_version"]["disabled"], True)
-        # 没有 min/max 才会用 ListFieldEditor 的 DraftNumberInput 直接输入框（有 min 和 max 会变成滑块）
+        self.assertEqual(fields["reply_image_files"]["copy_text"], str(tsg.MEDIA_DIR.resolve()))
+        self.assertEqual(fields["reply_image_files"]["copy_label"], "复制 media 路径")
+        self.assertEqual(fields["reply_image_files"]["hint_display"], "popover")
+        expected_short_labels = {
+            "id": "规则 ID",
+            "name": "规则名称",
+            "enabled": "启用这条规则",
+            "scope_chat_types": "生效会话类型",
+            "keywords": "关键词",
+            "regexes": "正则表达式",
+            "case_sensitive": "区分大小写",
+            "reply_text": "固定回复文本",
+            "reply_image_files": "固定回复图片文件",
+            "reply_image_base64": "图片 Base64",
+            "trigger_probability_percent": "触发概率（%）",
+            "silence_seconds": "静默时长（秒）",
+        }
+        for field_name, label in expected_short_labels.items():
+            self.assertEqual(fields[field_name]["label"], label)
+            self.assertEqual(fields[field_name].get("hint_display"), "popover")
         for numeric_field in ("trigger_probability_percent", "silence_seconds"):
             self.assertNotIn("min", fields[numeric_field])
             self.assertNotIn("max", fields[numeric_field])
+        self.assertEqual(schema["sections"]["plugin"]["fields"]["config_version"]["disabled"], True)
+
         self.assertEqual(fields["trigger_probability_percent"]["type"], "integer")
         self.assertEqual(fields["silence_seconds"]["type"], "integer")
         self.assertEqual(schema["sections"]["settings"]["fields"]["silence_scope"]["choices"], ["session", "global"])
 
         self.assertEqual(schema["sections"]["general"]["fields"]["rules"]["item_fields"]["scope_chat_types"]["choices"], ["群聊", "私聊"])
 
+
+    async def test_legacy_dashboard_schema_keeps_descriptive_labels(self):
+        with patch.object(tsg, "_dashboard_supports_field_hints", return_value=False):
+            schema = tsg.TopicSilenceGuard().get_webui_config_schema(plugin_id="local.topic-silence-guard")
+        fields = schema["sections"]["general"]["fields"]["rules"]["item_fields"]
+        self.assertEqual(fields["id"]["label"], "规则 ID（唯一标识，不重复）")
+        self.assertEqual(fields["scope_chat_types"]["label"], "生效会话类型（只在这些类型里匹配，不选=全部）")
+        self.assertIn("media", fields["reply_image_files"]["label"])
+        self.assertEqual(fields["reply_image_files"]["media_dir"], str(tsg.MEDIA_DIR.resolve()))
+        self.assertNotIn("hint_display", fields["id"])
+
+    async def test_new_rule_defaults_prefill_sample_and_avoid_used_id(self):
+        self.plugin.set_plugin_config(make_config(rules=[{"id": "rule-1", "name": "新规则 1", "enabled": False}]).model_dump())
+        with patch.object(tsg, "_dashboard_supports_field_hints", return_value=True):
+            schema = self.plugin.get_webui_config_schema(plugin_id="local.topic-silence-guard")
+        fields = schema["sections"]["general"]["fields"]["rules"]["item_fields"]
+        self.assertEqual(fields["id"]["default"], "rule-2")
+        self.assertEqual(fields["name"]["default"], "新规则 2")
+        self.assertEqual(fields["keywords"]["default"], ["示例关键词"])
+        self.assertEqual(fields["reply_text"]["default"], "这个话题先停一下。")
+        self.assertEqual(fields["reply_image_files"]["default"], ["不太喵.jpg"])
 
     async def test_probability_zero_never_triggers_and_does_not_try_later_rule(self):
         rules = [
