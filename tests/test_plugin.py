@@ -372,10 +372,12 @@ class TopicSilenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fields["reply_image_files"]["media_dir"], str(tsg.MEDIA_DIR.resolve()))
         self.assertIn(str(tsg.MEDIA_DIR.resolve()), fields["reply_image_files"]["label"])
         self.assertEqual(schema["sections"]["plugin"]["fields"]["config_version"]["disabled"], True)
-        self.assertEqual(fields["trigger_probability_percent"]["min"], 0)
-        self.assertEqual(fields["trigger_probability_percent"]["max"], 100)
-        self.assertEqual(fields["silence_seconds"]["min"], 1)
-        self.assertEqual(fields["silence_seconds"]["max"], tsg.MAX_SILENCE_SECONDS)
+        # 没有 min/max 才会用 ListFieldEditor 的 DraftNumberInput 直接输入框（有 min 和 max 会变成滑块）
+        for numeric_field in ("trigger_probability_percent", "silence_seconds"):
+            self.assertNotIn("min", fields[numeric_field])
+            self.assertNotIn("max", fields[numeric_field])
+        self.assertEqual(fields["trigger_probability_percent"]["type"], "integer")
+        self.assertEqual(fields["silence_seconds"]["type"], "integer")
         self.assertEqual(schema["sections"]["settings"]["fields"]["silence_scope"]["choices"], ["session", "global"])
 
         self.assertEqual(schema["sections"]["general"]["fields"]["rules"]["item_fields"]["scope_chat_types"]["choices"], ["群聊", "私聊"])
@@ -621,6 +623,16 @@ class TopicSilenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.send.hybrid_calls), 1)
         self.assertEqual(self.send.calls, [])
         self.assertFalse(result["custom_result"]["reply_sent"])
+
+    def test_hook_and_command_component_names_do_not_collide(self):
+        components = tsg.TopicSilenceGuard().get_components()
+        hooks = [c for c in components if str(c.get("type", "")).upper() == "HOOK_HANDLER"]
+        names = [str(c.get("name", "")) for c in components]
+        self.assertEqual(len(hooks), 1)
+        self.assertEqual(hooks[0]["name"], "topic_silence_guard_hook")
+        self.assertEqual(hooks[0]["metadata"].get("hook"), "chat.receive.before_process")
+        self.assertEqual(hooks[0]["metadata"].get("handler_name"), "filter_message")
+        self.assertEqual(len(names), len(set(names)), "同一插件的组件名必须互不覆盖")
 
 if __name__ == "__main__":
     unittest.main()

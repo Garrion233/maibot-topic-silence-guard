@@ -1,0 +1,29 @@
+name: Publish v0.2.1 GitHub Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/publish-v0.2.1-release.yml
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view v0.2.1 >/dev/null 2>&1; then
+            echo "Release v0.2.1 already exists"
+          else
+            gh release create v0.2.1 --title "v0.2.1" --notes-file CHANGELOG.md
+          fi

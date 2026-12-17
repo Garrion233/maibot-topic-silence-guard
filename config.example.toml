@@ -9,7 +9,7 @@ config_version = "0.1.0"
 silence_scope = "session"
 send_retries = 2
 send_retry_delay_seconds = 0.4
-send_timeout_seconds = 2.0
+send_timeout_seconds = 5.0
 fallback_reply_text = ""
 dedupe_ttl_seconds = 86400
 

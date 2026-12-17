@@ -204,7 +204,7 @@ class SettingsSection(PluginConfigBase):
         json_schema_extra={'label': '重试间隔（秒）', 'hint': '两次重试之间等待的时间，例如 0.4 秒。'},
     )
     send_timeout_seconds: float = Field(
-        default=2.0,
+        default=5.0,
         ge=0.5,
         le=10.0,
         description="单次 send.text 调用的超时时间（秒）。",
@@ -298,7 +298,7 @@ class TopicRule(PluginConfigBase):
         ge=1,
         le=MAX_SILENCE_SECONDS,
         description="触发者静默时长（秒），范围 1 秒到 30 天。",
-        json_schema_extra={'label': '静默时长 秒（例如 600=10 分钟）', 'hint': '命中后忽略该用户消息的时间；例如 600 秒 = 10 分钟，最长 30 天，最短 1 秒。'},
+        json_schema_extra={'label': '静默时长 秒（1 秒–30 天，如 600=10 分钟）', 'hint': '命中后忽略该用户消息的时间；例如 600 秒 = 10 分钟，最长 30 天，最短 1 秒。'},
     )
 
     @field_validator("id", "reply_text", mode="before")
@@ -431,7 +431,7 @@ class TopicSilenceGuard(MaiBotPlugin):
     config_model = TopicSilenceConfig
 
     def get_webui_config_schema(self, **kwargs: Any) -> Dict[str, Any]:
-        """在 SDK 自动生成的 Schema 上给数组对象字段补充数字范围提示。"""
+        """在 SDK 自动生成的 Schema 上补充数组对象字段的 hint/media 信息。"""
         schema = super().get_webui_config_schema(**kwargs)
         item_fields = (
             schema.get("sections", {})
@@ -440,15 +440,6 @@ class TopicSilenceGuard(MaiBotPlugin):
             .get("rules", {})
             .get("item_fields", {})
         )
-        bounds = {
-            "trigger_probability_percent": (0, 100, 1),
-            "silence_seconds": (1, MAX_SILENCE_SECONDS, 1),
-        }
-        for name, (min_value, max_value, step) in bounds.items():
-            if name in item_fields:
-                item_fields[name]["min"] = min_value
-                item_fields[name]["max"] = max_value
-                item_fields[name]["step"] = step
         for name, field in TopicRule.model_fields.items():
             extra = field.json_schema_extra
             if name in item_fields and isinstance(extra, dict):
@@ -911,7 +902,7 @@ class TopicSilenceGuard(MaiBotPlugin):
 
     @HookHandler(
         "chat.receive.before_process",
-        name="topic_silence_guard",
+        name="topic_silence_guard_hook",
         description="命中话题时中止当前入站消息主链，发送固定回复并静默非操作员触发者",
         mode=HookMode.BLOCKING,
         order=HookOrder.EARLY,
