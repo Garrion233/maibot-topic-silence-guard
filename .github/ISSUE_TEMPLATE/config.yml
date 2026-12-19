@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 📖 使用说明（README）
+    url: https://github.com/Garrion233/maibot-topic-silence-guard/blob/main/README.md
+    about: 安装、配置和固定回复图片的说明先看这里
+  - name: 💬 MaiBot 使用与安装求助（Discussions）
+    url: https://github.com/Mai-with-u/MaiBot/discussions
+    about: 使用咨询、安装、部署和配置求助请前往 MaiBot 官方 Discussions
+  - name: 📖 MaiBot 官方文档
+    url: https://docs.maibot.chat
+    about: 安装指南、配置说明和常见问题
