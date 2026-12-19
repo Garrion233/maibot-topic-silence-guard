@@ -52,3 +52,8 @@
 ## 示例
 
 关键词 `__` → 回复「这个话题先停一下。」→ 静默 600 秒 → 触发概率 100
+
+## 反馈与贡献
+
+- 遇到 Bug 或想提功能建议：请先搜一下已有 Issues，再用 [Issue 模板](https://github.com/Garrion233/maibot-topic-silence-guard/issues/new/choose) 提交
+- 想提交 PR：请先读 [CONTRIBUTING.md](CONTRIBUTING.md)
