@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "id": "github.garrion233.topic-silence-guard",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "name": "话题触发静默 | Topic Silence Guard",
   "description": "聊到指定话题时，让麦麦回一句，并暂时不理触发者。",
   "author": {
@@ -17,7 +17,7 @@
   },
   "host_application": {
     "min_version": "1.4.11",
-    "max_version": "1.4.99"
+    "max_version": "1.5.99"
   },
   "sdk": {
     "min_version": "2.24.0",
