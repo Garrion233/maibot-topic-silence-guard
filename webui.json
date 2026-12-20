@@ -1,0 +1,286 @@
+{
+  "schema_version": 2,
+  "required_capabilities": [
+    "declarative_basic"
+  ],
+  "workspace_title": "话题触发静默",
+  "pages": [
+    {
+      "id": "silence-list",
+      "title": "静默名单",
+      "description": "查看当前被静默的用户、来源规则和到期时间；选中一行即可解除。",
+      "icon": "list",
+      "mode": "declarative",
+      "queries": {
+        "list": {
+          "api": "webui_silence_list",
+          "version": "1"
+        },
+        "audit": {
+          "api": "webui_silence_audit",
+          "version": "1"
+        }
+      },
+      "actions": {
+        "unmute": {
+          "api": "webui_silence_unmute",
+          "version": "1",
+          "parameters": {
+            "key": {
+              "type": "string",
+              "required": true,
+              "max_length": 512
+            }
+          },
+          "arguments": {
+            "key": {
+              "scope": "selection",
+              "source": "silenceRow",
+              "field": "key"
+            }
+          },
+          "confirmation": "解除后，这条静默立即失效；如没有其他静默，该用户会恢复发言。"
+        }
+      },
+      "content": [
+        {
+          "type": "grid",
+          "columns": 3,
+          "children": [
+            {
+              "type": "stat",
+              "label": "生效中的静默",
+              "value": {
+                "source": "list",
+                "field": "count"
+              }
+            },
+            {
+              "type": "stat",
+              "label": "1 分钟内到期",
+              "value": {
+                "source": "list",
+                "field": "soon_count"
+              }
+            },
+            {
+              "type": "stat",
+              "label": "24 小时触发",
+              "value": {
+                "source": "audit",
+                "field": "triggers_24h"
+              }
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "value": "数据是打开页面或点右上角「刷新」时的快照，剩余时间也在刷新后更新"
+        },
+        {
+          "type": "tabs",
+          "children": [
+            {
+              "type": "stack",
+              "label": "当前静默",
+              "children": [
+                {
+                  "type": "text",
+                  "value": "当前没有静默。命中规则后，名单会出现在这里。",
+                  "when": {
+                    "reference": {
+                      "source": "list",
+                      "field": "silences"
+                    },
+                    "operator": "empty"
+                  }
+                },
+                {
+                  "type": "table",
+                  "label": "点击一行即可解除",
+                  "value": {
+                    "source": "list",
+                    "field": "silences"
+                  },
+                  "when": {
+                    "reference": {
+                      "source": "list",
+                      "field": "silences"
+                    },
+                    "operator": "not_empty"
+                  },
+                  "selection": "silenceRow",
+                  "detail": "silenceDetail",
+                  "columns": [
+                    {
+                      "field": "user_id",
+                      "label": "用户"
+                    },
+                    {
+                      "field": "scope_label",
+                      "label": "范围"
+                    },
+                    {
+                      "field": "chat_label",
+                      "label": "会话"
+                    },
+                    {
+                      "field": "rule_text",
+                      "label": "来源规则"
+                    },
+                    {
+                      "field": "expiry_text",
+                      "label": "到期（刷新时）"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "stack",
+              "label": "触发审计",
+              "children": [
+                {
+                  "type": "text",
+                  "value": "最近 50 条触发和解除记录；触发记录带来源规则、范围和发送结果，解除记录显示解除方式"
+                },
+                {
+                  "type": "text",
+                  "value": "还没有触发或解除记录。命中规则后会出现在这里。",
+                  "when": {
+                    "reference": {
+                      "source": "audit",
+                      "field": "entries"
+                    },
+                    "operator": "empty"
+                  }
+                },
+                {
+                  "type": "table",
+                  "label": "最近 50 条",
+                  "value": {
+                    "source": "audit",
+                    "field": "entries"
+                  },
+                  "when": {
+                    "reference": {
+                      "source": "audit",
+                      "field": "entries"
+                    },
+                    "operator": "not_empty"
+                  },
+                  "columns": [
+                    {
+                      "field": "time_text",
+                      "label": "时间"
+                    },
+                    {
+                      "field": "event_text",
+                      "label": "事件"
+                    },
+                    {
+                      "field": "user_id",
+                      "label": "用户"
+                    },
+                    {
+                      "field": "rule_text",
+                      "label": "来源规则"
+                    },
+                    {
+                      "field": "detail_text",
+                      "label": "详情"
+                    },
+                    {
+                      "field": "result_text",
+                      "label": "结果"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "dialog",
+          "name": "silenceDetail",
+          "label": "静默详情",
+          "children": [
+            {
+              "type": "text",
+              "label": "用户",
+              "value": {
+                "scope": "selection",
+                "source": "silenceRow",
+                "field": "user_id"
+              }
+            },
+            {
+              "type": "text",
+              "label": "平台",
+              "value": {
+                "scope": "selection",
+                "source": "silenceRow",
+                "field": "platform"
+              }
+            },
+            {
+              "type": "text",
+              "label": "范围",
+              "value": {
+                "scope": "selection",
+                "source": "silenceRow",
+                "field": "scope_label"
+              }
+            },
+            {
+              "type": "text",
+              "label": "会话",
+              "value": {
+                "scope": "selection",
+                "source": "silenceRow",
+                "field": "chat_label"
+              }
+            },
+            {
+              "type": "text",
+              "label": "来源规则",
+              "value": {
+                "scope": "selection",
+                "source": "silenceRow",
+                "field": "rule_text"
+              }
+            },
+            {
+              "type": "text",
+              "label": "到期时间",
+              "value": {
+                "scope": "selection",
+                "source": "silenceRow",
+                "field": "expires_at_text"
+              }
+            },
+            {
+              "type": "text",
+              "label": "剩余时间（刷新时）",
+              "value": {
+                "scope": "selection",
+                "source": "silenceRow",
+                "field": "remaining_text"
+              }
+            },
+            {
+              "type": "text",
+              "value": "解除只影响选中的这一条静默；如果该用户还有其他静默，仍会受限制"
+            },
+            {
+              "type": "button",
+              "label": "解除这条静默",
+              "action": "unmute",
+              "variant": "danger"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

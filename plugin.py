@@ -22,12 +22,13 @@ from packaging.version import InvalidVersion, Version
 
 from pydantic import field_validator, model_validator
 
-from maibot_sdk import Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase
+from maibot_sdk import API, Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase
 from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder
 
 
-STATE_VERSION = 1
+STATE_VERSION = 2
 STATE_FILE_NAME = "state.json"
+MAX_AUDIT_EVENTS = 200
 
 
 ALLOWED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif"}
@@ -44,6 +45,20 @@ def _sniff_image_format(data: bytes) -> Optional[str]:
     if data[:6] in (b"GIF87a", b"GIF89a"):
         return "gif"
     return None
+
+
+def _format_duration_seconds(total_seconds: int) -> str:
+    total = max(0, int(total_seconds))
+    days, rest = divmod(total, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, seconds = divmod(rest, 60)
+    if days:
+        return f"{days} 天 {hours} 小时"
+    if hours:
+        return f"{hours} 小时 {minutes} 分"
+    if minutes:
+        return f"{minutes} 分 {seconds} 秒"
+    return f"{seconds} 秒"
 
 
 def _decode_image_base64(value: str) -> bytes:
@@ -456,6 +471,37 @@ class TopicSilenceGuard(MaiBotPlugin):
 
     config_model = TopicSilenceConfig
 
+    def _silence_list_snapshot_text(self, now: Optional[float] = None) -> str:
+        now = time.time() if now is None else now
+        rows = [
+            dict(entry)
+            for entry in self._silences.values()
+            if float(entry.get("until", 0.0)) > now
+        ]
+        rows.sort(key=lambda e: (float(e.get("until", 0.0)), str(e.get("user_id") or "")))
+        if not rows:
+            return "当前没有被静默的用户。"
+        soon_count = sum(1 for entry in rows if float(entry.get("until", 0.0)) - now <= 60)
+        lines = [f"当前静默 {len(rows)} 条 · 1 分钟内到期 {soon_count} 条"]
+        for index, entry in enumerate(rows, 1):
+            until = float(entry.get("until", 0.0))
+            user_id = str(entry.get("user_id") or "")
+            platform = str(entry.get("platform") or "")
+            scope = str(entry.get("scope") or "session")
+            scope_label = "所有会话" if scope == "global" else "仅当前会话"
+            group_id = str(entry.get("group_id") or "")
+            chat_label = f"群 {group_id}" if group_id else "私聊"
+            rule_id = str(entry.get("rule_id") or "")
+            rule_name = self._rule_display_name(rule_id)
+            rule_text = rule_name if rule_name == rule_id else f"{rule_name}（{rule_id}）"
+            expires_at_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(until))
+            remaining = max(0, int(until - now))
+            who = f"{platform} {user_id}".strip()
+            lines.append(
+                f"{index}. {who} · {scope_label} · {chat_label} · 来源 {rule_text} · 到期 {expires_at_text}（还剩 {_format_duration_seconds(remaining)}）"
+            )
+        return "\n".join(lines)
+
     def get_webui_config_schema(self, **kwargs: Any) -> Dict[str, Any]:
         """在 SDK 自动生成的 Schema 上补充数组对象字段的 hint/media 信息。"""
         schema = super().get_webui_config_schema(**kwargs)
@@ -502,6 +548,33 @@ class TopicSilenceGuard(MaiBotPlugin):
             item_fields["keywords"]["default"] = ["示例关键词"]
             item_fields["reply_text"]["default"] = "这个话题先停一下。"
             item_fields["reply_image_files"]["default"] = ["不太喵.jpg"]
+        snapshot = self._silence_list_snapshot_text()
+        settings_fields = schema.get("sections", {}).get("settings", {}).get("fields", {})
+        template = settings_fields.get("fallback_reply_text") if isinstance(settings_fields, dict) else None
+        if isinstance(schema.get("sections"), dict) and isinstance(template, dict):
+            snapshot_field = dict(template)
+            snapshot_field.update(
+                {
+                    "name": "silence_list_snapshot",
+                    "default": snapshot,
+                    "description": "当前被静默的人员名单；打开或刷新配置页时更新。",
+                    "label": "当前静默名单",
+                    "hint": "要一次解除该用户的全部静默，用 /tsg unmute <QQ号>。",
+                    "disabled": True,
+                    "ui_type": "textarea",
+                    "rows": 8,
+                    "order": 0,
+                }
+            )
+            schema["sections"]["silence_list"] = {
+                "name": "silence_list",
+                "title": "静默名单",
+                "description": "当前被静默的人员名单（打开或刷新页面时更新）",
+                "icon": "list",
+                "collapsed": False,
+                "order": 3,
+                "fields": {"silence_list_snapshot": snapshot_field},
+            }
         return schema
 
     def __init__(self) -> None:
@@ -510,6 +583,8 @@ class TopicSilenceGuard(MaiBotPlugin):
         self._quiet_users_path: Optional[Path] = None
         self._silences: Dict[str, Dict[str, Any]] = {}
         self._handled_events: Dict[str, float] = {}
+        self._audit_events: List[Dict[str, Any]] = []
+        self._trigger_times: List[float] = []
         self._compiled_rules: List[_CompiledRule] = []
         self._operators: set[str] = set()
         self._operators_refreshed_at: float = 0.0
@@ -625,15 +700,35 @@ class TopicSilenceGuard(MaiBotPlugin):
                 except (TypeError, ValueError):
                     continue
 
+        raw_audit = payload.get("audit")
+        if isinstance(raw_audit, list):
+            self._audit_events = [dict(item) for item in raw_audit if isinstance(item, dict)][-MAX_AUDIT_EVENTS:]
+        raw_trigger_times = payload.get("trigger_times")
+        if isinstance(raw_trigger_times, list):
+            for raw_time in raw_trigger_times:
+                try:
+                    self._trigger_times.append(float(raw_time))
+                except (TypeError, ValueError):
+                    continue
+        else:
+            self._trigger_times = [
+                float(item.get("time") or 0.0)
+                for item in self._audit_events
+                if item.get("type") == "trigger"
+            ]
+
     def _serialize_state(self, now: float) -> Dict[str, Any]:
         ttl = self.config.settings.dedupe_ttl_seconds
         self._handled_events = {
             key: ts for key, ts in self._handled_events.items() if now - ts <= ttl
         }
+        self._trigger_times = [ts for ts in self._trigger_times if now - ts <= 86400]
         return {
             "version": STATE_VERSION,
             "silences": [dict(key=key, **entry) for key, entry in self._silences.items()],
             "handled_events": self._handled_events,
+            "audit": self._audit_events[-MAX_AUDIT_EVENTS:],
+            "trigger_times": self._trigger_times,
         }
 
     def _write_state_sync(self, payload: Dict[str, Any]) -> None:
@@ -657,6 +752,33 @@ class TopicSilenceGuard(MaiBotPlugin):
         for key in expired:
             self._silences.pop(key, None)
         return bool(expired)
+
+    def _append_audit_locked(self, entry: Dict[str, Any]) -> None:
+        self._audit_events.append(entry)
+        if len(self._audit_events) > MAX_AUDIT_EVENTS:
+            del self._audit_events[:-MAX_AUDIT_EVENTS]
+
+    def _rule_display_name(self, rule_id: str) -> str:
+        for rule in self.config.rules:
+            if rule.id == rule_id:
+                return str(rule.name or rule.id)
+        return rule_id or "未知规则"
+
+    def _unmute_audit_entry(self, entry: Dict[str, Any], now: float, via: str) -> Dict[str, Any]:
+        rule_id = str(entry.get("rule_id") or "")
+        return {
+            "type": "unmute",
+            "time": now,
+            "via": via,
+            "platform": str(entry.get("platform") or ""),
+            "session_id": str(entry.get("session_id") or ""),
+            "group_id": str(entry.get("group_id") or ""),
+            "user_id": str(entry.get("user_id") or ""),
+            "scope": str(entry.get("scope") or "session"),
+            "rule_id": rule_id,
+            "rule_name": self._rule_display_name(rule_id),
+            "until": float(entry.get("until", 0.0)),
+        }
 
     # ===== 操作员 =====
 
@@ -753,7 +875,7 @@ class TopicSilenceGuard(MaiBotPlugin):
         user_id: str,
         rule: TopicRule,
         now: float,
-    ) -> None:
+    ) -> float:
         scope = self.config.settings.silence_scope
         key = self._silence_key(scope, platform, session_id, group_id, user_id)
         until = now + float(rule.silence_seconds)
@@ -769,6 +891,7 @@ class TopicSilenceGuard(MaiBotPlugin):
             "rule_id": rule.id,
             "until": until,
         }
+        return until
 
     # ===== 消息解析 =====
 
@@ -1013,7 +1136,7 @@ class TopicSilenceGuard(MaiBotPlugin):
             if event_key in self._handled_events:
                 return {"action": "abort", "custom_result": {"reason": "duplicate_event"}}
             self._handled_events[event_key] = now
-            self._add_silence_locked(
+            silence_until = self._add_silence_locked(
                 platform=platform,
                 session_id=session_id,
                 group_id=group_id,
@@ -1035,6 +1158,26 @@ class TopicSilenceGuard(MaiBotPlugin):
             sender_id,
             sent,
         )
+        async with self._state_lock:
+            self._append_audit_locked(
+                {
+                    "type": "trigger",
+                    "time": now,
+                    "event_key": event_key,
+                    "platform": platform,
+                    "session_id": session_id,
+                    "group_id": group_id,
+                    "user_id": sender_id,
+                    "scope": self.config.settings.silence_scope,
+                    "rule_id": rule.id,
+                    "rule_name": str(rule.name or ""),
+                    "silence_seconds": int(rule.silence_seconds),
+                    "until": silence_until,
+                    "sent": bool(sent),
+                }
+            )
+            self._trigger_times.append(now)
+            await self._persist_locked(time.time())
         return {
             "action": "abort",
             "custom_result": {
@@ -1042,6 +1185,104 @@ class TopicSilenceGuard(MaiBotPlugin):
                 "reply_sent": sent,
             },
         }
+
+    # ===== WebUI：静默名单与触发审计 =====
+
+    @API("webui_silence_list", description="读取当前静默名单", version="1")
+    async def webui_silence_list(self) -> Dict[str, Any]:
+        now = time.time()
+        async with self._state_lock:
+            if self._prune_expired_locked(now):
+                await self._persist_locked(now)
+            entries = [(key, dict(entry)) for key, entry in self._silences.items()]
+        rows: List[Dict[str, Any]] = []
+        for key, entry in entries:
+            until = float(entry.get("until", 0.0))
+            rule_id = str(entry.get("rule_id") or "")
+            rule_name = self._rule_display_name(rule_id)
+            scope = str(entry.get("scope") or "session")
+            group_id = str(entry.get("group_id") or "")
+            remaining = max(0, int(until - now))
+            expires_at_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(until))
+            rows.append(
+                {
+                    "key": key,
+                    "user_id": str(entry.get("user_id") or ""),
+                    "platform": str(entry.get("platform") or ""),
+                    "scope": scope,
+                    "scope_label": "所有会话" if scope == "global" else "仅当前会话",
+                    "session_id": str(entry.get("session_id") or ""),
+                    "group_id": group_id,
+                    "chat_label": f"群 {group_id}" if group_id else "私聊",
+                    "rule_id": rule_id,
+                    "rule_name": rule_name,
+                    "rule_text": rule_name if rule_name == rule_id else f"{rule_name}（{rule_id}）",
+                    "until": until,
+                    "expires_at_text": expires_at_text,
+                    "remaining_seconds": remaining,
+                    "remaining_text": _format_duration_seconds(remaining),
+                    "expiry_text": f"{expires_at_text}（还剩 {_format_duration_seconds(remaining)}）",
+                }
+            )
+        rows.sort(key=lambda item: (item["until"], item["user_id"]))
+        soon_count = sum(1 for row in rows if 0 < row["remaining_seconds"] <= 60)
+        return {"now": now, "count": len(rows), "soon_count": soon_count, "silences": rows}
+
+    @API("webui_silence_audit", description="读取最近触发与解除审计", version="1")
+    async def webui_silence_audit(self) -> Dict[str, Any]:
+        now = time.time()
+        async with self._state_lock:
+            raw = list(self._audit_events[-50:])
+        entries: List[Dict[str, Any]] = []
+        for item in reversed(raw):
+            entry = dict(item)
+            entry.setdefault("time", 0.0)
+            entry.setdefault("type", "trigger")
+            event_time = float(entry.get("time") or 0.0)
+            rule_id = str(entry.get("rule_id") or "")
+            rule_name = str(entry.get("rule_name") or self._rule_display_name(rule_id) or "未知规则")
+            entry["time_text"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(event_time))
+            entry["rule_text"] = rule_name if rule_name == rule_id else f"{rule_name}（{rule_id}）"
+            if entry.get("type") == "unmute":
+                via = str(entry.get("via") or "")
+                via_label = "WebUI" if via == "webui" else "聊天指令" if via == "command" else (via or "手动")
+                entry["event_text"] = "解除"
+                entry["detail_text"] = f"{via_label}解除"
+                entry["result_text"] = "已解除"
+            else:
+                scope = str(entry.get("scope") or "session")
+                scope_label = "所有会话" if scope == "global" else "仅当前会话"
+                seconds = int(entry.get("silence_seconds") or 0)
+                entry["event_text"] = "触发"
+                entry["detail_text"] = f"范围 {scope_label} · 静默 {_format_duration_seconds(seconds)}"
+                entry["result_text"] = "回复已发送" if entry.get("sent") else "回复发送失败"
+            entries.append(entry)
+        cutoff = now - 86400
+        triggers_24h = sum(1 for ts in self._trigger_times if ts >= cutoff)
+        return {
+            "now": now,
+            "count": len(entries),
+            "triggers_24h": triggers_24h,
+            "entries": entries,
+        }
+
+    @API("webui_silence_unmute", description="解除一条当前静默", version="1")
+    async def webui_silence_unmute(self, key: str) -> Dict[str, Any]:
+        normalized_key = str(key or "").strip()
+        if not normalized_key:
+            raise ValueError("缺少静默 key")
+        now = time.time()
+        async with self._state_lock:
+            entry = self._silences.get(normalized_key)
+            if entry is None or float(entry.get("until", 0.0)) <= now:
+                self._prune_expired_locked(now)
+                await self._persist_locked(now)
+                return {"removed": False, "message": "这条静默已经不存在或已到期"}
+            self._silences.pop(normalized_key, None)
+            self._append_audit_locked(self._unmute_audit_entry(entry, now, "webui"))
+            await self._persist_locked(now)
+        self.ctx.logger.info("WebUI 解除静默: user=%s", entry.get("user_id"))
+        return {"removed": True, "user_id": str(entry.get("user_id") or ""), "message": "已解除静默"}
 
     # ===== 指令：手动解除 =====
 
@@ -1071,14 +1312,17 @@ class TopicSilenceGuard(MaiBotPlugin):
                 reply = "用法：/tsg unmute <QQ号>"
             else:
                 user_id = parts[2].strip()
+                now = time.time()
                 async with self._state_lock:
                     remove_keys = [
                         key for key, entry in self._silences.items()
                         if str(entry.get("user_id")) == user_id
                     ]
                     for key in remove_keys:
-                        self._silences.pop(key, None)
-                    await self._persist_locked(time.time())
+                        entry = self._silences.pop(key, None)
+                        if entry is not None:
+                            self._append_audit_locked(self._unmute_audit_entry(entry, now, "command"))
+                    await self._persist_locked(now)
                 reply = f"已解除 {user_id} 的 {len(remove_keys)} 条静默。"
         elif action == "list":
             now = time.time()
