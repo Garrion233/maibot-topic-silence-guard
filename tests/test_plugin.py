@@ -674,5 +674,190 @@ class TopicSilenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hooks[0]["metadata"].get("handler_name"), "filter_message")
         self.assertEqual(len(names), len(set(names)), "同一插件的组件名必须互不覆盖")
 
+    async def test_webui_silence_list_returns_active_rows(self):
+        await self.plugin.filter_message(make_message(text="测试话题", message_id="wl-1", user_id="1001"))
+        await self.plugin.filter_message(make_message(text="测试话题", message_id="wl-2", user_id="1002"))
+        by_user = {entry["user_id"]: key for key, entry in self.plugin._silences.items()}
+        self.plugin._silences[by_user["1001"]]["until"] = time.time() - 1
+        self.plugin._silences[by_user["1002"]]["until"] = time.time() + 42
+        result = await self.plugin.webui_silence_list()
+        self.assertEqual(result["count"], 1)
+        row = result["silences"][0]
+        self.assertEqual(row["user_id"], "1002")
+        self.assertEqual(row["rule_id"], "r1")
+        self.assertEqual(row["rule_name"], "测试规则")
+        self.assertEqual(row["scope"], "session")
+        self.assertEqual(row["scope_label"], "仅当前会话")
+        self.assertEqual(row["chat_label"], "群 g1")
+        self.assertGreater(row["remaining_seconds"], 0)
+        self.assertLessEqual(row["remaining_seconds"], 42)
+        self.assertIn("秒", row["remaining_text"])
+        self.assertIn("还剩", row["expiry_text"])
+        self.assertEqual(result["soon_count"], 1)
+        self.assertIn("（r1）", row["rule_text"])
+        self.assertNotIn(by_user["1001"], self.plugin._silences)
+
+    async def test_webui_silence_unmute_removes_entry_and_writes_audit(self):
+        await self.plugin.filter_message(make_message(text="测试话题", message_id="wu-1"))
+        row = (await self.plugin.webui_silence_list())["silences"][0]
+        result = await self.plugin.webui_silence_unmute(row["key"])
+        self.assertTrue(result["removed"])
+        self.assertEqual(result["user_id"], "1001")
+        self.assertEqual(self.plugin._silences, {})
+        audit = await self.plugin.webui_silence_audit()
+        self.assertEqual(audit["count"], 2)
+        self.assertEqual(audit["entries"][0]["type"], "unmute")
+        self.assertEqual(audit["entries"][0]["via"], "webui")
+        self.assertEqual(audit["entries"][0]["event_text"], "解除")
+        self.assertEqual(audit["entries"][0]["detail_text"], "WebUI解除")
+        self.assertEqual(audit["entries"][0]["result_text"], "已解除")
+        self.assertEqual(audit["entries"][0]["rule_id"], "r1")
+        again = await self.plugin.webui_silence_unmute(row["key"])
+        self.assertFalse(again["removed"])
+        payload = json.loads(self.plugin._state_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["silences"], [])
+        self.assertEqual(payload["audit"][-1]["type"], "unmute")
+
+    async def test_trigger_audit_records_source_scope_and_result(self):
+        await self.plugin.filter_message(make_message(text="测试话题", message_id="wa-1"))
+        audit = await self.plugin.webui_silence_audit()
+        self.assertEqual(audit["count"], 1)
+        self.assertEqual(audit["triggers_24h"], 1)
+        entry = audit["entries"][0]
+        self.assertEqual(entry["type"], "trigger")
+        self.assertEqual(entry["event_text"], "触发")
+        self.assertEqual(entry["result_text"], "回复已发送")
+        self.assertIn("范围 仅当前会话", entry["detail_text"])
+        self.assertIn("10 分 0 秒", entry["detail_text"])
+        self.assertRegex(entry["time_text"], r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
+        self.assertEqual(entry["event_key"], "qq:wa-1")
+        self.assertEqual(entry["rule_id"], "r1")
+        self.assertEqual(entry["rule_name"], "测试规则")
+        self.assertEqual(entry["scope"], "session")
+        self.assertEqual(entry["platform"], "qq")
+        self.assertEqual(entry["user_id"], "1001")
+        self.assertEqual(entry["silence_seconds"], 600)
+        self.assertTrue(entry["sent"])
+        self.assertGreater(entry["until"], time.time() + 500)
+        second = tsg.TopicSilenceGuard()
+        second._set_context(FakeContext(self.data_dir, FakeSend(), FakeConfig()))
+        second.set_plugin_config(make_config().model_dump())
+        await second.on_load()
+        reloaded = await second.webui_silence_audit()
+        self.assertEqual(reloaded["entries"][0]["rule_id"], "r1")
+
+    async def test_trigger_time_survives_restart_from_real_trigger(self):
+        await self.plugin.filter_message(make_message(text="测试话题", message_id="tt-restart-1"))
+        self.assertEqual(len(self.plugin._trigger_times), 1)
+        second = tsg.TopicSilenceGuard()
+        second._set_context(FakeContext(self.data_dir, FakeSend(), FakeConfig()))
+        second.set_plugin_config(make_config().model_dump())
+        await second.on_load()
+        audit = await second.webui_silence_audit()
+        self.assertEqual(audit["triggers_24h"], 1)
+
+    async def test_trigger_audit_records_failed_send(self):
+        self.send.results = [False, False, False]
+        await self.plugin.filter_message(make_message(text="测试话题", message_id="waf-1"))
+        entry = (await self.plugin.webui_silence_audit())["entries"][0]
+        self.assertEqual(entry["type"], "trigger")
+        self.assertEqual(entry["result_text"], "回复发送失败")
+        self.assertFalse(entry["sent"])
+
+    async def test_webui_silence_audit_24h_count_is_independent_of_retention(self):
+        now = time.time()
+        self.plugin._audit_events = [
+            {"type": "trigger", "time": now - 10, "user_id": str(1000 + i), "rule_id": "r1"}
+            for i in range(55)
+        ] + [{"type": "trigger", "time": now - 90000, "user_id": "9999", "rule_id": "old"}]
+        self.plugin._trigger_times = [now - 10] * 205 + [now - 90000]
+        audit = await self.plugin.webui_silence_audit()
+        self.assertEqual(audit["count"], 50)
+        self.assertEqual(audit["triggers_24h"], 205)
+
+    async def test_tsg_unmute_command_writes_unmute_audit(self):
+        await self.plugin.filter_message(make_message(text="测试话题", message_id="tsg-audit-1"))
+        await self.plugin.handle_tsg_command(matched_groups={"tsg_command": "/tsg unmute 1001"})
+        self.assertEqual(self.plugin._silences, {})
+        audit = await self.plugin.webui_silence_audit()
+        self.assertEqual(audit["entries"][0]["type"], "unmute")
+        self.assertEqual(audit["entries"][0]["via"], "command")
+        self.assertEqual(audit["entries"][0]["event_text"], "解除")
+        self.assertEqual(audit["entries"][0]["detail_text"], "聊天指令解除")
+
+    async def test_trigger_times_survive_restart_and_are_pruned(self):
+        now = time.time()
+        self.plugin._trigger_times = [now - 20, now - 90000]
+        payload = self.plugin._serialize_state(now)
+        self.assertEqual(payload["trigger_times"], [now - 20])
+        self.plugin._state_path.write_text(json.dumps(payload), encoding="utf-8")
+        second = tsg.TopicSilenceGuard()
+        second._set_context(FakeContext(self.data_dir, FakeSend(), FakeConfig()))
+        second.set_plugin_config(make_config().model_dump())
+        await second.on_load()
+        self.assertEqual(second._trigger_times, [now - 20])
+
+    async def test_config_schema_has_silence_list_section(self):
+        empty_schema = tsg.TopicSilenceGuard().get_webui_config_schema(plugin_id="local.topic-silence-guard")
+        section = empty_schema["sections"]["silence_list"]
+        self.assertEqual(section["title"], "静默名单")
+        self.assertEqual(section["order"], 3)
+        field = section["fields"]["silence_list_snapshot"]
+        self.assertTrue(field["disabled"])
+        self.assertEqual(field["ui_type"], "textarea")
+        self.assertIn("当前没有被静默的用户", field["default"])
+
+        now = time.time()
+        self.plugin._silences["demo"] = {
+            "user_id": "2245855218",
+            "platform": "qq",
+            "scope": "session",
+            "session_id": "qq:123",
+            "group_id": "953126414",
+            "rule_id": "rule-1",
+            "until": now + 90,
+        }
+        schema = self.plugin.get_webui_config_schema(plugin_id="local.topic-silence-guard")
+        text = schema["sections"]["silence_list"]["fields"]["silence_list_snapshot"]["default"]
+        self.assertIn("当前静默 1 条", text)
+        self.assertIn("一次解除该用户的全部静默", field["hint"])
+        self.assertNotIn("插件页面", text)
+        self.assertIn("2245855218", text)
+        self.assertIn("仅当前会话", text)
+        self.assertIn("群 953126414", text)
+        self.assertIn("rule-1", text)
+        self.assertIn("还剩", text)
+
+    def test_webui_declaration_is_native_declarative(self):
+        declaration = json.loads((PLUGIN_ROOT / "webui.json").read_text(encoding="utf-8"))
+        page = declaration["pages"][0]
+        self.assertEqual(declaration["schema_version"], 2)
+        self.assertEqual(declaration["required_capabilities"], ["declarative_basic"])
+        self.assertEqual(page["mode"], "declarative")
+        self.assertEqual(page["queries"]["list"]["api"], "webui_silence_list")
+        self.assertEqual(page["queries"]["audit"]["api"], "webui_silence_audit")
+        self.assertEqual(page["actions"]["unmute"]["api"], "webui_silence_unmute")
+        self.assertEqual(page["content"][2]["children"][0]["children"][1]["columns"][0]["label"], "用户")
+        self.assertEqual(page["content"][2]["children"][0]["children"][1]["columns"][0]["field"], "user_id")
+        self.assertNotIn("avatar_url", [column["field"] for column in page["content"][2]["children"][0]["children"][1]["columns"]])
+        self.assertEqual(page["actions"]["unmute"]["arguments"]["key"]["scope"], "selection")
+        self.assertEqual(page["actions"]["unmute"]["arguments"]["key"]["field"], "key")
+        self.assertIsNotNone(page["actions"]["unmute"].get("confirmation"))
+        types = []
+        stack = list(page["content"])
+        while stack:
+            node = stack.pop()
+            types.append(node["type"])
+            stack.extend(node.get("children", []))
+        for needed in ("stat", "tabs", "table", "dialog", "button"):
+            self.assertIn(needed, types)
+        self.assertNotIn("image", types)
+        components = tsg.TopicSilenceGuard().get_components()
+        apis = {str(item.get("name")) for item in components if str(item.get("type", "")).upper() == "API"}
+        self.assertEqual(apis, {"webui_silence_list", "webui_silence_audit", "webui_silence_unmute"})
+        manifest = json.loads((PLUGIN_ROOT / "_manifest.json").read_text(encoding="utf-8"))
+        self.assertNotIn("chat.get_avatar", manifest["capabilities"])
+
+
 if __name__ == "__main__":
     unittest.main()
