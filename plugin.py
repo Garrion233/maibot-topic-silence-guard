@@ -10,6 +10,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -443,7 +444,7 @@ class TopicSilenceConfig(PluginConfigBase):
     rules: List[TopicRule] = Field(
         default_factory=list,
         description="话题规则；按配置顺序，第一条命中的启用规则生效。",
-        json_schema_extra={'label': '话题规则', 'hint': '从上到下匹配；第一条启用且命中的规则生效。概率未命中时麦麦正常继续，不会再试后面的规则；管理员/操作员不受影响。「生效会话类型」只筛选这条规则在哪些会话里参与匹配，与「静默范围」无关；不选=群聊、私聊都匹配。下拉框的搜索只用于筛选项。', 'max_items': MAX_RULES},
+        json_schema_extra={'label': '话题规则', 'hint': '从上到下匹配；第一条启用且命中的规则生效。概率未命中时麦麦正常继续，不会再试后面的规则；操作员和本地控制台不受影响。「生效会话类型」只筛选这条规则在哪些会话里参与匹配，与「静默范围」无关；不选=群聊、私聊都匹配。下拉框的搜索只用于筛选项。', 'max_items': MAX_RULES},
     )
 
     @model_validator(mode="after")
@@ -580,6 +581,7 @@ class TopicSilenceGuard(MaiBotPlugin):
     def __init__(self) -> None:
         super().__init__()
         self._state_path: Optional[Path] = None
+        self._quiet_users: Dict[str, Optional[float]] = {}
         self._quiet_users_path: Optional[Path] = None
         self._silences: Dict[str, Dict[str, Any]] = {}
         self._handled_events: Dict[str, float] = {}
@@ -671,6 +673,20 @@ class TopicSilenceGuard(MaiBotPlugin):
             return
         if not isinstance(payload, dict):
             return
+        raw_users = payload.get("quiet_users")
+        if isinstance(raw_users, dict):
+            for uid, until in raw_users.items():
+                if not re.fullmatch(r"[0-9]+", uid):
+                    continue
+                if until is None:
+                    self._quiet_users[uid] = None
+                elif type(until) in (int, float):
+                    try:
+                        if math.isfinite(until):
+                            self._quiet_users[uid] = float(until)
+                    except OverflowError:
+                        continue
+
         raw_silences = payload.get("silences")
         if isinstance(raw_silences, list):
             for item in raw_silences:
@@ -725,6 +741,7 @@ class TopicSilenceGuard(MaiBotPlugin):
         self._trigger_times = [ts for ts in self._trigger_times if now - ts <= 86400]
         return {
             "version": STATE_VERSION,
+            "quiet_users": dict(self._quiet_users),
             "silences": [dict(key=key, **entry) for key, entry in self._silences.items()],
             "handled_events": self._handled_events,
             "audit": self._audit_events[-MAX_AUDIT_EVENTS:],
@@ -738,12 +755,14 @@ class TopicSilenceGuard(MaiBotPlugin):
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, self._state_path)
 
-    async def _persist_locked(self, now: float) -> None:
+    async def _persist_locked(self, now: float) -> bool:
         try:
             payload = self._serialize_state(now)
             await asyncio.to_thread(self._write_state_sync, payload)
+            return True
         except Exception:
             self.ctx.logger.warning("保存话题静默状态失败", exc_info=True)
+            return False
 
     def _prune_expired_locked(self, now: float) -> bool:
         expired = [
@@ -751,7 +770,12 @@ class TopicSilenceGuard(MaiBotPlugin):
         ]
         for key in expired:
             self._silences.pop(key, None)
-        return bool(expired)
+        expired_users = [
+            uid for uid, until in self._quiet_users.items() if until is not None and until <= now
+        ]
+        for uid in expired_users:
+            del self._quiet_users[uid]
+        return bool(expired or expired_users)
 
     def _append_audit_locked(self, entry: Dict[str, Any]) -> None:
         self._audit_events.append(entry)
@@ -1110,6 +1134,8 @@ class TopicSilenceGuard(MaiBotPlugin):
             )
             if changed:
                 await self._persist_locked(now)
+            if sender_id in self._quiet_users:
+                return {"action": "abort", "custom_result": {"reason": "quiet_users_active"}}
             if silenced:
                 return {"action": "abort", "custom_result": {"reason": "topic_silence_active"}}
         if await self._is_quiet_users_active(sender_id, now):
@@ -1284,11 +1310,70 @@ class TopicSilenceGuard(MaiBotPlugin):
         self.ctx.logger.info("WebUI 解除静默: user=%s", entry.get("user_id"))
         return {"removed": True, "user_id": str(entry.get("user_id") or ""), "message": "已解除静默"}
 
-    # ===== 指令：手动解除 =====
+    # ===== 指令 =====
+
+    async def _handle_quiet_command(self, args: List[str]) -> str:
+        usage = (
+            "用法：/tsg quiet add <QQ号> [分钟]（省略分钟则永久）\n"
+            "/tsg quiet del <QQ号>（也可用 remove）\n"
+            "/tsg quiet list 或 /tsg quiet clear"
+        )
+        if not args or args[0].lower() == "help":
+            return usage
+        action = args[0].lower()
+        uid = args[1] if len(args) > 1 else ""
+        if action in {"add", "del", "remove"}:
+            if len(args) != 2 and not (action == "add" and len(args) == 3):
+                return usage
+            if not re.fullmatch(r"[0-9]+", uid):
+                return "QQ 号须为纯数字。\n" + usage
+        elif action not in {"list", "clear"} or len(args) != 1:
+            return "未知子命令或参数有误。\n" + usage
+
+        async with self._state_lock:
+            now = time.time()
+            if action == "add":
+                until = None
+                duration = "永久"
+                if len(args) == 3:
+                    if not re.fullmatch(r"[0-9]+", args[2]):
+                        return "分钟必须是正整数。"
+                    try:
+                        minutes = int(args[2])
+                        if minutes <= 0:
+                            return "分钟必须是正整数。"
+                        until = now + minutes * 60
+                    except (ValueError, OverflowError):
+                        return "分钟数过大。"
+                    duration = f"{minutes} 分钟"
+                self._quiet_users[uid] = until
+                reply = f"已将 {uid} 加入完全静默名单（{duration}）。"
+
+            changed = self._prune_expired_locked(now) or action == "add"
+            if action in {"del", "remove"}:
+                if uid in self._quiet_users:
+                    del self._quiet_users[uid]
+                    reply = f"已将 {uid} 移出完全静默名单。"
+                    changed = True
+                else:
+                    reply = f"{uid} 不在完全静默名单中。"
+            elif action == "clear":
+                reply = f"已清空完全静默名单，共 {len(self._quiet_users)} 人。"
+                self._quiet_users.clear()
+                changed = True
+            elif action == "list":
+                lines = []
+                for uid, until in sorted(self._quiet_users.items()):
+                    duration = "永久" if until is None else f"剩余约 {math.ceil((until - now) / 60)} 分钟"
+                    lines.append(f"{uid} | {duration}")
+                reply = "完全静默名单：\n" + "\n".join(lines) if lines else "完全静默名单为空。"
+            if changed and not await self._persist_locked(now):
+                reply += " 保存失败，本次更改仅在内存中生效。"
+            return reply
 
     @Command(
         "topic_silence_guard",
-        description="管理话题触发静默：/tsg list、/tsg unmute <QQ号>",
+        description="管理话题触发静默：/tsg list、/tsg unmute <QQ号>、/tsg quiet",
         pattern=r"(?P<tsg_command>^/tsg(?:\s+.*)?$)",
         permission="operator",
     )
@@ -1305,8 +1390,11 @@ class TopicSilenceGuard(MaiBotPlugin):
             reply = (
                 "话题触发静默指令：\n"
                 "/tsg list              查看当前静默\n"
-                "/tsg unmute <QQ号>     手动解除该用户全部静默"
+                "/tsg unmute <QQ号>     解除该用户全部话题静默\n"
+                "/tsg quiet             管理完全静默名单（add/del/remove/list/clear/help）"
             )
+        elif action == "quiet":
+            reply = await self._handle_quiet_command(parts[2:])
         elif action == "unmute":
             if len(parts) < 3 or not parts[2].strip().isdigit():
                 reply = "用法：/tsg unmute <QQ号>"
@@ -1337,7 +1425,7 @@ class TopicSilenceGuard(MaiBotPlugin):
                 await self._persist_locked(now)
             reply = "当前没有静默。" if not lines else "当前静默：\n" + "\n".join(lines[:50])
         else:
-            reply = "未知子命令。\n用法：/tsg list 或 /tsg unmute <QQ号>"
+            reply = "未知子命令。\n请用 /tsg help 查看用法。"
         if stream_id:
             try:
                 await self.ctx.send.text(reply, stream_id)
