@@ -285,13 +285,121 @@ class TopicSilenceTests(unittest.IsolatedAsyncioTestCase):
         allowed = await self.plugin.filter_message(make_message(text="普通聊天", message_id="op2", user_id="9000"))
         self.assertIsNone(allowed)
 
+    async def _quiet(self, args):
+        await self.plugin.handle_tsg_command(stream_id="s1", text=f"/tsg quiet {args}")
+        return self.send.calls[-1][0]
+
+    def _state(self):
+        return json.loads((self.data_dir / "state.json").read_text(encoding="utf-8"))
+
+    async def test_quiet_commands(self):
+        self.assertIn("为空", await self._quiet("list"))
+        self.assertIn("永久", await self._quiet("add 1001"))
+        self.assertIn("5 分钟", await self._quiet("add 2002 5"))
+        listing = await self._quiet("list")
+        self.assertIn("1001 | 永久", listing)
+        self.assertIn("2002 | 剩余约 5 分钟", listing)
+        self.assertIn("移出", await self._quiet("del 1001"))
+        self.assertIn("不在", await self._quiet("del 1001"))
+        self.assertIn("移出", await self._quiet("remove 2002"))
+        self.assertEqual(self._state()["quiet_users"], {})
+        await self._quiet("add 1001 1")
+        await self._quiet("add 1001")
+        await self._quiet("add 2002")
+        self.assertIn("2 人", await self._quiet("clear"))
+        self.assertEqual(self._state()["quiet_users"], {})
+
+    async def test_quiet_help_and_validation(self):
+        await self.plugin.handle_tsg_command(stream_id="s1", matched_groups={"tsg_command": "/tsg help"})
+        help_text = self.send.calls[-1][0]
+        self.assertIn("/tsg quiet", help_text)
+        self.assertIn("remove", help_text)
+        self.assertIn("help", help_text)
+        for args in ("add", "add abc", "add 1 2 3", "del", "del abc", "unknown"):
+            self.assertIn("用法", await self._quiet(args))
+        self.assertIn("用法", await self._quiet("help"))
+        self.assertIn("用法", await self._quiet(""))
+        for minutes in ("0", "-1", "1.5", "xyz"):
+            self.assertIn("正整数", await self._quiet(f"add 1001 {minutes}"))
+        self.assertIn("完全静默名单为空", await self._quiet("list"))
+
+    async def test_quiet_save_failure_is_reported(self):
+        with patch.object(self.plugin, "_write_state_sync", side_effect=OSError("disk full")):
+            reply = await self._quiet("add 3003")
+        self.assertIn("完全静默名单", reply)
+        self.assertIn("保存失败", reply)
+        self.assertIn("3003", self.plugin._quiet_users)
+
+    async def test_quiet_expiry_saved_by_hook_and_list(self):
+        now = time.time()
+        with patch.object(tsg.time, "time", return_value=now) as clock:
+            await self._quiet("add 1001 1")
+            await self._quiet("add 2002 2")
+            clock.return_value = now + 59
+            result = await self.plugin.filter_message(make_message(text="普通消息"))
+            self.assertEqual(result["action"], "abort")
+            clock.return_value = now + 60
+            self.assertIsNone(await self.plugin.filter_message(make_message(text="普通消息")))
+            self.assertEqual(self._state()["quiet_users"], {"2002": now + 120})
+            clock.return_value = now + 120
+            self.assertIn("为空", await self._quiet("list"))
+            self.assertEqual(self._state()["quiet_users"], {})
+
+    async def test_quiet_restart_and_topic_priority(self):
+        await self.plugin.filter_message(make_message(user_id="3003"))
+        before = self._state()
+        await self._quiet("add 1001")
+        await self._quiet("add 2002 5")
+        state = self._state()
+        for key in ("silences", "handled_events", "audit", "trigger_times"):
+            self.assertEqual(before[key], state[key])
+        self.assertIsNone(state["quiet_users"]["1001"])
+        restarted = tsg.TopicSilenceGuard()
+        restarted._set_context(self.ctx)
+        restarted.set_plugin_config(make_config().model_dump())
+        await restarted.on_load()
+        self.send.calls.clear()
+        with patch.object(restarted, "_match_rule") as match:
+            for uid in ("1001", "2002"):
+                result = await restarted.filter_message(make_message(user_id=uid))
+                self.assertEqual(result["action"], "abort")
+                self.assertEqual(result["custom_result"]["reason"], "quiet_users_active")
+            match.assert_not_called()
+        self.assertEqual(self.send.calls, [])
+
+    async def test_quiet_invalid_entries_are_skipped(self):
+        users = {"1001": None, "bad": None, "2": True, "3": {}, "4": "oops", "5": 10**400}
+        (self.data_dir / "state.json").write_text(json.dumps({"quiet_users": users}), encoding="utf-8")
+        self.plugin._load_state()
+        self.assertEqual(self.plugin._quiet_users, {"1001": None})
+
+    async def test_quiet_exemptions_and_disabled_hook(self):
+        await self._quiet("add 1001")
+        self.send.calls.clear()
+        self.ctx.config.values["plugin.permission"] = ["qq:1001"]
+        await self.plugin._refresh_operators()
+        self.assertIsNone(await self.plugin.filter_message(make_message()))
+        self.assertIsNone(await self.plugin.filter_message(make_message(platform="bot_console")))
+        self.ctx.config.values["plugin.permission"] = []
+        await self.plugin._refresh_operators()
+        self.plugin.set_plugin_config(make_config(enabled=False).model_dump())
+        self.assertIsNone(await self.plugin.filter_message(make_message()))
+        self.assertEqual(self.send.calls, [])
+
     async def test_quiet_users_state_is_read_only(self):
         qdir = self.root / "data" / "plugins" / "local.quiet-users"
         qdir.mkdir(parents=True)
         qfile = qdir / "quiet_users.json"
         qfile.write_text(json.dumps({"version": 1, "users": {"2002": None}}), encoding="utf-8")
         before = qfile.read_bytes()
+        modified = qfile.stat().st_mtime_ns
+        await self._quiet("add 2002 5")
+        await self._quiet("clear")
+        self.assertIn("为空", await self._quiet("list"))
+        self.send.calls.clear()
         result = await self.plugin.filter_message(make_message(text="测试话题", message_id="q1", user_id="2002"))
+        self.assertEqual(result["custom_result"]["reason"], "quiet_users_active")
+        self.assertEqual(qfile.stat().st_mtime_ns, modified)
         self.assertEqual(result["action"], "abort")
         self.assertEqual(self.send.calls, [])
         self.assertEqual(qfile.read_bytes(), before)
