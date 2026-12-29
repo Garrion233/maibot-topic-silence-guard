@@ -359,7 +359,7 @@ class TopicSilenceTests(unittest.IsolatedAsyncioTestCase):
         restarted.set_plugin_config(make_config().model_dump())
         await restarted.on_load()
         self.send.calls.clear()
-        with patch.object(restarted, "_match_rule") as match:
+        with patch.object(restarted, "_match_rules") as match:
             for uid in ("1001", "2002"):
                 result = await restarted.filter_message(make_message(user_id=uid))
                 self.assertEqual(result["action"], "abort")
@@ -493,11 +493,15 @@ class TopicSilenceTests(unittest.IsolatedAsyncioTestCase):
             "reply_image_files": "固定回复图片文件",
             "reply_image_base64": "图片 Base64",
             "trigger_probability_percent": "触发概率（%）",
+            "continue_on_probability_miss": "概率未命中后继续匹配后续规则",
             "silence_seconds": "静默时长（秒）",
         }
         for field_name, label in expected_short_labels.items():
             self.assertEqual(fields[field_name]["label"], label)
             self.assertEqual(fields[field_name].get("hint_display"), "popover")
+        switch = fields["continue_on_probability_miss"]
+        self.assertIs(switch["default"], False)
+        self.assertTrue(switch["hint"])
         for numeric_field in ("trigger_probability_percent", "silence_seconds"):
             self.assertNotIn("min", fields[numeric_field])
             self.assertNotIn("max", fields[numeric_field])
@@ -543,6 +547,91 @@ class TopicSilenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result)
         self.assertEqual(self.send.calls, [])
         self.assertEqual(self.plugin._silences, {})
+
+    def test_old_rule_defaults_to_stop_on_probability_miss(self):
+        self.assertIs(make_config().rules[0].continue_on_probability_miss, False)
+
+    async def test_match_rule_returns_first_match_or_none(self):
+        rules = [
+            {"id": "first", "enabled": True, "keywords": ["测试"], "reply_text": "一"},
+            {"id": "second", "enabled": True, "keywords": ["话题"], "reply_text": "二"},
+        ]
+        self.plugin.set_plugin_config(make_config(rules=rules).model_dump())
+        await self.plugin.on_config_update("self", {}, "0.1.0")
+        self.assertEqual(self.plugin._match_rule("测试话题", "群聊").rule.id, "first")
+        self.assertIsNone(self.plugin._match_rule("普通聊天", "群聊"))
+        self.assertIsNone(self.plugin._match_rule("", "群聊"))
+
+    async def test_quiet_user_skips_probability_roll(self):
+        await self._quiet("add 2002 5")
+        with patch("plugin.random.random") as roll:
+            result = await self.plugin.filter_message(make_message(text="测试话题", user_id="2002"))
+        self.assertEqual(result["custom_result"]["reason"], "quiet_users_active")
+        roll.assert_not_called()
+
+    async def _check_probability_chain(self, overrides, draws, winner=None):
+        rules = [
+            {
+                "id": f"r{i}", "enabled": True, "keywords": ["测试话题"],
+                "reply_text": f"回复{i}", "silence_seconds": 60 * i,
+                **options,
+            }
+            for i, options in enumerate(overrides, 1)
+        ]
+        self.plugin.set_plugin_config(make_config(rules=rules).model_dump())
+        await self.plugin.on_config_update("self", {}, "0.1.0")
+        with patch("plugin.random.random", side_effect=draws) as roll:
+            result = await self.plugin.filter_message(make_message())
+        self.assertEqual(roll.call_count, len(draws))
+        if winner is None:
+            self.assertIsNone(result)
+            self.assertEqual(self.send.calls, [])
+            self.assertEqual(self.plugin._silences, {})
+            self.assertEqual(self.plugin._handled_events, {})
+            self.assertEqual(self.plugin._audit_events, [])
+            self.assertEqual(self.plugin._trigger_times, [])
+            return
+        self.assertEqual(result["action"], "abort")
+        self.assertEqual([call[0] for call in self.send.calls], [f"回复{winner}"])
+        self.assertEqual(len(self.plugin._handled_events), 1)
+        entry, = self.plugin._silences.values()
+        self.assertEqual(entry["rule_id"], f"r{winner}")
+        self.assertAlmostEqual(entry["until"] - time.time(), 60 * winner, delta=5)
+
+    async def test_probability_continue_stops_at_first_trigger(self):
+        await self._check_probability_chain([
+            {"trigger_probability_percent": 0, "continue_on_probability_miss": True},
+            {"trigger_probability_percent": 100, "continue_on_probability_miss": True},
+            {},
+        ], [0.0, 0.999], winner=2)
+
+    async def test_probability_continue_skips_ineligible_rules(self):
+        await self._check_probability_chain([
+            {"trigger_probability_percent": 0, "continue_on_probability_miss": True},
+            {"keywords": ["别的话题"]},
+            {"enabled": False},
+            {"scope_chat_types": ["私聊"]},
+            {"keywords": [], "regexes": ["测试.*题"]},
+        ], [0.1, 0.2], winner=5)
+
+    async def test_probability_continue_no_later_match(self):
+        await self._check_probability_chain([
+            {"trigger_probability_percent": 0, "continue_on_probability_miss": True},
+            {"keywords": ["别的话题"]},
+        ], [0.1])
+
+    async def test_probability_continue_stops_at_later_closed_switch(self):
+        await self._check_probability_chain([
+            {"trigger_probability_percent": 0, "continue_on_probability_miss": True},
+            {"trigger_probability_percent": 50, "continue_on_probability_miss": False},
+            {},
+        ], [0.1, 0.5])
+
+    async def test_probability_continue_all_miss_once(self):
+        await self._check_probability_chain([
+            {"trigger_probability_percent": 50, "continue_on_probability_miss": True, "regexes": ["测试"]},
+            {"trigger_probability_percent": 75, "continue_on_probability_miss": True},
+        ], [0.5, 0.75])
 
     async def test_probability_100_triggers(self):
         with patch("plugin.random.random", return_value=0.999):
