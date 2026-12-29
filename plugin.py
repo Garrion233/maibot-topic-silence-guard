@@ -17,7 +17,7 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Pattern, Tuple
+from typing import Any, Awaitable, Callable, Dict, Iterator, List, Literal, Optional, Pattern, Tuple
 
 from packaging.version import InvalidVersion, Version
 
@@ -94,6 +94,7 @@ _LEGACY_RULE_LABELS = {
     "reply_text": "固定回复文本（只发图片可留空）",
     "reply_image_base64": "图片 Base64（高级，通常用 media 文件即可）",
     "trigger_probability_percent": "触发概率 %（0–100，每次命中后随机）",
+    "continue_on_probability_miss": "概率未命中后继续匹配后续规则",
     "silence_seconds": "静默时长 秒（1 秒–30 天，如 600=10 分钟）",
 }
 
@@ -332,8 +333,16 @@ class TopicRule(PluginConfigBase):
         default=100,
         ge=0,
         le=100,
-        description="规则命中后触发概率，单位为百分比（0-100，默认 100）。未命中概率时不 abort、不回复、不静默，也不再尝试后续规则。",
-        json_schema_extra={'label': '触发概率（%）', 'hint': '每次话题命中后，按这个概率决定是否触发；没触发时，麦麦照常继续回复，也不会再匹配后面的规则'},
+        description="话题命中后的触发概率（0–100%，默认 100%）。概率未命中时默认停止匹配，开启本条规则的「概率未命中后继续匹配后续规则」后才会继续。",
+        json_schema_extra={'label': '触发概率（%）', 'hint': '话题命中后按这个概率决定是否触发。概率未命中时默认不再尝试后续规则，开启本条规则的继续匹配开关后才会往下试'},
+    )
+    continue_on_probability_miss: bool = Field(
+        default=False,
+        description="本条规则概率未命中时默认停止匹配。开启后只向下匹配，不回头，每条规则独立判定一次，触发即停。没有规则触发时麦麦照常回复。",
+        json_schema_extra={
+            'label': '概率未命中后继续匹配后续规则',
+            'hint': '默认关闭，本条规则概率未命中就停。开启后只往下试，不回头，每条符合条件的规则按自己的概率判定一次。概率命中就停；概率没中，且遇到未开启此项的规则时也停',
+        },
     )
     silence_seconds: int = Field(
         default=600,
@@ -443,8 +452,8 @@ class TopicSilenceConfig(PluginConfigBase):
     settings: SettingsSection = Field(default_factory=SettingsSection)
     rules: List[TopicRule] = Field(
         default_factory=list,
-        description="话题规则；按配置顺序，第一条命中的启用规则生效。",
-        json_schema_extra={'label': '话题规则', 'hint': '从上到下匹配；第一条启用且命中的规则生效。概率未命中时麦麦正常继续，不会再试后面的规则；操作员和本地控制台不受影响。「生效会话类型」只筛选这条规则在哪些会话里参与匹配，与「静默范围」无关；不选=群聊、私聊都匹配。下拉框的搜索只用于筛选项。', 'max_items': MAX_RULES},
+        description="话题规则；按配置顺序，第一条触发的启用规则生效。",
+        json_schema_extra={'label': '话题规则', 'hint': '从上到下匹配；启用且命中的规则各自判定概率，触发即停。概率未命中时默认停止，开启本条规则的继续匹配开关后才会往下试；操作员和本地控制台不受影响。「生效会话类型」只筛选这条规则在哪些会话里参与匹配，与「静默范围」无关；不选=群聊、私聊都匹配。下拉框的搜索只用于筛选项。', 'max_items': MAX_RULES},
     )
 
     @model_validator(mode="after")
@@ -647,19 +656,21 @@ class TopicSilenceGuard(MaiBotPlugin):
             compiled.append(_CompiledRule(rule, keywords, tuple(regexes), rule.case_sensitive))
         self._compiled_rules = compiled
 
-    def _match_rule(self, text: str, chat_type: str) -> Optional[_CompiledRule]:
+    def _match_rules(self, text: str, chat_type: str) -> Iterator[_CompiledRule]:
         if not text.strip():
-            return None
+            return
         for compiled in self._compiled_rules:
             allowed_chat_types = compiled.rule.scope_chat_types
             if allowed_chat_types and chat_type not in allowed_chat_types:
                 continue
             haystack = text if compiled.case_sensitive else text.lower()
-            if any(keyword in haystack for keyword in compiled.keywords):
-                return compiled
-            if any(pattern.search(text) for pattern in compiled.regexes):
-                return compiled
-        return None
+            if any(keyword in haystack for keyword in compiled.keywords) or any(
+                pattern.search(text) for pattern in compiled.regexes
+            ):
+                yield compiled
+
+    def _match_rule(self, text: str, chat_type: str) -> Optional[_CompiledRule]:
+        return next(self._match_rules(text, chat_type), None)
 
     # ===== 状态读写 =====
 
@@ -1143,17 +1154,19 @@ class TopicSilenceGuard(MaiBotPlugin):
 
         text = self._extract_text(message)
         chat_type = "群聊" if group_id else "私聊"
-        compiled = self._match_rule(text, chat_type)
-        if compiled is None:
-            return None
-        rule = compiled.rule
-        if random.random() * 100.0 >= rule.trigger_probability_percent:
+        for compiled in self._match_rules(text, chat_type):
+            rule = compiled.rule
+            if random.random() * 100.0 < rule.trigger_probability_percent:
+                break
             self.ctx.logger.debug(
                 "话题命中但概率未触发: rule=%s user=%s probability=%s%%",
                 rule.id,
                 sender_id,
                 rule.trigger_probability_percent,
             )
+            if not rule.continue_on_probability_miss:
+                return None
+        else:
             return None
         event_key = self._event_key(message, platform, session_id, text)
         async with self._state_lock:
