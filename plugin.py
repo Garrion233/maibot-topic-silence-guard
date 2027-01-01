@@ -600,6 +600,7 @@ class TopicSilenceGuard(MaiBotPlugin):
         self._operators: set[str] = set()
         self._operators_refreshed_at: float = 0.0
         self._state_lock = asyncio.Lock()
+        self._last_dry_run: Optional[Dict[str, Any]] = None
 
     # ===== 生命周期 =====
 
@@ -1224,6 +1225,224 @@ class TopicSilenceGuard(MaiBotPlugin):
                 "reply_sent": sent,
             },
         }
+
+    # ===== WebUI：规则试运行（只读） =====
+
+    def _dry_run_scope_label(self) -> str:
+        if self.config.settings.silence_scope == "global":
+            return "该用户的所有会话"
+        return "仅当前会话"
+
+    def _dry_run_summary(self, result: Dict[str, Any]) -> str:
+        lines: List[str] = ["试运行只读预览：不会发送消息，也不会写入静默名单、审计或去重记录。"]
+        preview = str(result.get("text") or "")
+        if len(preview) > 120:
+            preview = preview[:120] + "…"
+        lines.append(f"消息：{preview}")
+        sender = str(result.get("sender") or "")
+        if sender:
+            lines.append(f"发送者：{sender} · {result.get('chat_type') or ''}")
+        if result.get("triggered"):
+            lines.append(
+                f"结果：将触发规则「{result.get('rule_name') or result.get('rule_id')}」（{result.get('rule_id')}）"
+            )
+            lines.append("命中：" + "、".join(result.get("matched") or []))
+            lines.append(f"概率：{result.get('probability_percent')}% → 命中（本次模拟抽签）")
+            if result.get("will_send_reply") is False:
+                lines.append("固定回复：不会发送（没填会话/群号；正式运行只在有会话时才发送固定回复）")
+            else:
+                reply_text = str(result.get("reply_text") or "")
+                reply_images = [str(name) for name in (result.get("reply_images") or [])]
+                reply_parts: List[str] = []
+                if reply_text:
+                    reply_parts.append(f"文本「{reply_text}」")
+                if reply_images:
+                    reply_parts.append("图片 " + "、".join(reply_images))
+                if result.get("reply_has_image") and not reply_images:
+                    reply_parts.append("Base64 图片")
+                lines.append(
+                    "固定回复：" + ("；".join(reply_parts) if reply_parts else "（没配置固定回复，正式运行将不发送内容）")
+                )
+            lines.append(f"静默：{result.get('silence_seconds')} 秒（{result.get('silence_scope_label')}）")
+        else:
+            lines.append("结果：不触发")
+            lines.append("原因：" + str(result.get("reason") or ""))
+        steps = result.get("steps") or []
+        if steps:
+            lines.append("规则检查顺序：")
+            for index, step in enumerate(steps, 1):
+                hit_text = "命中" if step.get("probability_hit") else "未命中"
+                matches_text = "、".join(step.get("matches") or [])
+                lines.append(
+                    f"{index}. {step.get('rule_name')}（{step.get('rule_id')}）｜{matches_text}｜概率 {step.get('probability_percent')}% → {hit_text}｜{step.get('outcome') or ''}"
+                )
+        lines.append("提示：概率是这次模拟抽签的结果，正式运行时每次都会重新抽；试运行不会真的发消息。")
+        summary = "\n".join(lines)
+        if len(summary) > 3900:
+            summary = summary[:3900] + "…"
+        return summary
+
+    def _dry_run_finish(self, result: Dict[str, Any]) -> Dict[str, Any]:
+        result["summary"] = self._dry_run_summary(result)
+        self._last_dry_run = result
+        return result
+
+    async def _is_operator_readonly(self, platform: str, user_id: str) -> bool:
+        """只读判断是否操作员：不刷新权限缓存，也不改任何共享状态。"""
+        if platform.strip().lower() == LOCAL_CONSOLE_PLATFORM:
+            return True
+        try:
+            raw = await self.ctx.config.get("plugin.permission")
+        except Exception:
+            return False
+        key = f"{platform.strip().lower()}:{user_id.strip()}"
+        if not isinstance(raw, list):
+            return False
+        for item in raw:
+            text = str(item).strip()
+            if not text or ":" not in text:
+                continue
+            item_platform, _, item_user = text.partition(":")
+            if item_user.strip() and f"{item_platform.strip().lower()}:{item_user.strip()}" == key:
+                return True
+        return False
+
+    @API("webui_dry_run", description="试运行一条消息：只读预览规则匹配与处理结果", version="1")
+    async def webui_dry_run(
+        self,
+        text: str,
+        sender_id: str = "10001",
+        chat_type: str = "群聊",
+        session_id: str = "",
+        platform: str = "qq",
+    ) -> Dict[str, Any]:
+        """只读试运行：不发送消息，不写静默名单、审计或去重记录，也不修改正式状态。"""
+        text = str(text or "")
+        sender_id = str(sender_id or "").strip() or "10001"
+        chat_type = str(chat_type or "群聊").strip()
+        session_id = str(session_id or "").strip()
+        platform = str(platform or "qq").strip().lower() or "qq"
+        base: Dict[str, Any] = {
+            "triggered": False,
+            "steps": [],
+            "sender": f"{platform}:{sender_id}",
+            "chat_type": chat_type,
+            "text": text,
+            "platform": platform,
+            "session_id": session_id,
+        }
+
+        def finish(reason: str, **extra: Any) -> Dict[str, Any]:
+            return self._dry_run_finish({**base, "reason": reason, **extra})
+
+        if chat_type not in ("群聊", "私聊"):
+            return finish("会话类型只能是群聊或私聊")
+        if not sender_id.isdigit():
+            return finish("发送者 QQ 必须是数字")
+        if not self.config.plugin.enabled:
+            return finish("插件当前未启用，正式运行时不会处理这条消息")
+        if await self._is_operator_readonly(platform, sender_id):
+            return finish("发送者是操作员或来自本地控制台：完全放行，消息照常处理", bypassed=True)
+        now = time.time()
+        async with self._state_lock:
+            quiet_until = self._quiet_users.get(sender_id) if sender_id in self._quiet_users else None
+            quiet_active = sender_id in self._quiet_users and (
+                quiet_until is None or float(quiet_until) > now
+            )
+        if quiet_active:
+            return finish("发送者在完全静默名单里：正式运行时消息会被忽略，不会进入话题匹配")
+        group_id = session_id if chat_type == "群聊" else ""
+        async with self._state_lock:
+            silence_keys = [
+                self._silence_key("global", platform, session_id, group_id, sender_id),
+                self._silence_key("session", platform, session_id, group_id, sender_id),
+            ]
+            silenced = any(
+                self._silences.get(key) is not None
+                and float(self._silences[key].get("until", 0.0)) > now
+                for key in silence_keys
+            )
+        if silenced:
+            return finish("发送者当前处于话题静默中：正式运行时消息会被拦下，不再匹配话题规则")
+        if await self._is_quiet_users_active(sender_id, now):
+            return finish("发送者当前被完全静默：正式运行时消息会被忽略，不会进入话题匹配")
+        if not text.strip():
+            return finish("消息为空，不会命中任何规则")
+
+        steps: List[Dict[str, Any]] = []
+        for compiled in self._match_rules(text, chat_type):
+            rule = compiled.rule
+            haystack = text if rule.case_sensitive else text.lower()
+            matches: List[str] = []
+            for keyword in rule.keywords:
+                needle = keyword if rule.case_sensitive else keyword.lower()
+                if needle in haystack:
+                    matches.append(f"关键词「{keyword}」")
+            for pattern in compiled.regexes:
+                if pattern.search(text):
+                    matches.append(f"正则「{pattern.pattern}」")
+            if not matches:
+                continue
+            probability_hit = random.random() * 100.0 < rule.trigger_probability_percent
+            if probability_hit:
+                outcome = "概率命中，将触发这条规则"
+            elif rule.continue_on_probability_miss:
+                outcome = "概率未命中，已开启继续匹配，继续检查后续规则"
+            else:
+                outcome = "概率未命中，未开启继续匹配，停止后续匹配"
+            steps.append(
+                {
+                    "rule_id": rule.id,
+                    "rule_name": str(rule.name or rule.id),
+                    "matches": matches,
+                    "probability_percent": int(rule.trigger_probability_percent),
+                    "probability_hit": probability_hit,
+                    "continue_on_probability_miss": bool(rule.continue_on_probability_miss),
+                    "outcome": outcome,
+                }
+            )
+            if probability_hit:
+                reply_images = [str(name) for name in rule.reply_image_files]
+                will_send_reply = bool(session_id)
+                if will_send_reply:
+                    reason = "命中规则并触发：会发送固定回复，然后静默触发者"
+                else:
+                    reason = "命中规则并触发：没填会话/群号，正式运行时不会发送固定回复，仍会静默触发者"
+                return finish(
+                    reason,
+                    triggered=True,
+                    steps=steps,
+                    rule_id=rule.id,
+                    rule_name=str(rule.name or rule.id),
+                    matched=matches,
+                    probability_percent=int(rule.trigger_probability_percent),
+                    probability_hit=True,
+                    reply_text=str(rule.reply_text or ""),
+                    reply_images=reply_images,
+                    reply_has_image=bool(reply_images or rule.reply_image_base64),
+                    will_send_reply=will_send_reply,
+                    silence_seconds=int(rule.silence_seconds),
+                    silence_scope=self.config.settings.silence_scope,
+                    silence_scope_label=self._dry_run_scope_label(),
+                )
+            if not rule.continue_on_probability_miss:
+                return finish(
+                    "概率未命中，本条规则没有开启「概率未命中后继续匹配后续规则」：停止匹配，消息照常放行",
+                    steps=steps,
+                )
+        if steps:
+            return finish("命中的规则概率都没中：消息照常放行", steps=steps)
+        return finish("没有已启用且命中的规则：消息照常放行", steps=steps)
+
+    @API("webui_dry_run_result", description="读取最近一次试运行结果（只读）", version="1")
+    async def webui_dry_run_result(self) -> Dict[str, Any]:
+        if self._last_dry_run is None:
+            return {
+                "triggered": False,
+                "steps": [],
+                "summary": "输入一条消息后点「试运行」，这里会显示命中过程与预计处理结果。试运行只读：不会发送消息，也不会写入状态。",
+            }
+        return dict(self._last_dry_run)
 
     # ===== WebUI：静默名单与触发审计 =====
 
