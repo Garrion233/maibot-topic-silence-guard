@@ -133,6 +133,224 @@ class TopicSilenceTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self.tmp.cleanup()
 
+    async def test_dry_run_reports_match_and_is_read_only(self):
+        before = self.plugin._state_path.read_bytes() if self.plugin._state_path.exists() else None
+        snapshot = (
+            dict(self.plugin._handled_events),
+            list(self.plugin._audit_events),
+            list(self.plugin._trigger_times),
+            dict(self.plugin._silences),
+            dict(self.plugin._quiet_users),
+            set(self.plugin._operators),
+            self.plugin._operators_refreshed_at,
+        )
+        with patch("plugin.random.random", return_value=0.0) as roll:
+            result = await self.plugin.webui_dry_run("这个是测试话题", "1001", "群聊", "g1", "qq")
+        self.assertTrue(result["triggered"])
+        self.assertEqual(result["rule_id"], "r1")
+        self.assertEqual(result["rule_name"], "测试规则")
+        self.assertIn("测试话题", result["matched"][0])
+        self.assertEqual(result["probability_percent"], 100)
+        self.assertEqual(result["silence_seconds"], 600)
+        self.assertTrue(result["will_send_reply"])
+        self.assertIn("仅当前会话", result["silence_scope_label"])
+        self.assertIn("将触发规则", result["summary"])
+        self.assertEqual(roll.call_count, 1)
+        self.assertEqual(self.send.calls, [])
+        self.assertEqual(
+            snapshot,
+            (
+                dict(self.plugin._handled_events),
+                list(self.plugin._audit_events),
+                list(self.plugin._trigger_times),
+                dict(self.plugin._silences),
+                dict(self.plugin._quiet_users),
+                set(self.plugin._operators),
+                self.plugin._operators_refreshed_at,
+            ),
+        )
+        self.assertEqual(
+            before,
+            self.plugin._state_path.read_bytes() if self.plugin._state_path.exists() else None,
+        )
+        last = await self.plugin.webui_dry_run_result()
+        self.assertEqual(last["rule_id"], "r1")
+        self.assertIn("试运行", last["summary"])
+        fresh = await tsg.TopicSilenceGuard().webui_dry_run_result()
+        self.assertEqual(fresh["steps"], [])
+        self.assertIn("试运行", fresh["summary"])
+
+    async def test_dry_run_reports_regex_match(self):
+        cfg = make_config(
+            rules=[
+                {
+                    "id": "rx",
+                    "name": "正则规则",
+                    "enabled": True,
+                    "keywords": [],
+                    "regexes": ["^正则.*"],
+                    "reply_text": "正则回复",
+                    "trigger_probability_percent": 100,
+                }
+            ]
+        )
+        self.plugin.set_plugin_config(cfg.model_dump())
+        await self.plugin.on_load()
+        with patch("plugin.random.random", return_value=0.0):
+            result = await self.plugin.webui_dry_run("正则测试", "1007", "私聊", "", "qq")
+        self.assertTrue(result["triggered"])
+        self.assertEqual(result["rule_id"], "rx")
+        self.assertIn("正则", result["matched"][0])
+        self.assertIn("^正则.*", result["matched"][0])
+        self.assertEqual(self.send.calls, [])
+
+    async def test_dry_run_probability_miss_stops_or_continues(self):
+        cfg = make_config(
+            rules=[
+                {
+                    "id": "a",
+                    "name": "A",
+                    "enabled": True,
+                    "keywords": ["x"],
+                    "regexes": [],
+                    "reply_text": "A 的回复",
+                    "trigger_probability_percent": 0,
+                    "continue_on_probability_miss": False,
+                },
+                {
+                    "id": "b",
+                    "name": "B",
+                    "enabled": True,
+                    "keywords": ["x"],
+                    "regexes": [],
+                    "reply_text": "B 的回复",
+                    "trigger_probability_percent": 100,
+                },
+            ]
+        )
+        self.plugin.set_plugin_config(cfg.model_dump())
+        await self.plugin.on_load()
+        with patch("plugin.random.random", side_effect=[0.5]) as roll:
+            stopped = await self.plugin.webui_dry_run("x")
+        self.assertFalse(stopped["triggered"])
+        self.assertEqual(len(stopped["steps"]), 1)
+        self.assertFalse(stopped["steps"][0]["probability_hit"])
+        self.assertIn("停止后续匹配", stopped["steps"][0]["outcome"])
+        self.assertIn("停止匹配", stopped["reason"])
+        self.assertEqual(roll.call_count, 1)
+        self.assertEqual(self.send.calls, [])
+        cfg.rules[0].continue_on_probability_miss = True
+        self.plugin.set_plugin_config(cfg.model_dump())
+        await self.plugin.on_load()
+        with patch("plugin.random.random", side_effect=[0.5, 0.0]) as roll:
+            continued = await self.plugin.webui_dry_run("x")
+        self.assertTrue(continued["triggered"])
+        self.assertEqual(continued["rule_id"], "b")
+        self.assertEqual(len(continued["steps"]), 2)
+        self.assertTrue(continued["steps"][0]["continue_on_probability_miss"])
+        self.assertEqual(roll.call_count, 2)
+        self.assertEqual(self.send.calls, [])
+
+    async def test_dry_run_filters_operator_quiet_and_disabled(self):
+        self.ctx.config.values["plugin.permission"] = ["qq:1001"]
+        self.plugin._operators = set()
+        self.plugin._operators_refreshed_at = 123.0
+        bypassed = await self.plugin.webui_dry_run("测试话题", "1001", "群聊", "", "qq")
+        self.assertFalse(bypassed["triggered"])
+        self.assertTrue(bypassed.get("bypassed"))
+        self.assertEqual(bypassed["steps"], [])
+        self.assertEqual(self.plugin._operators, set())
+        self.assertEqual(self.plugin._operators_refreshed_at, 123.0)
+        self.plugin._quiet_users["1002"] = None
+        quieted = await self.plugin.webui_dry_run("测试话题", "1002", "群聊", "", "qq")
+        self.assertFalse(quieted["triggered"])
+        self.assertIn("完全静默", quieted["reason"])
+        self.plugin._silences["global|qq|1003"] = {
+            "user_id": "1003",
+            "platform": "qq",
+            "scope": "global",
+            "until": time.time() + 600,
+        }
+        silenced = await self.plugin.webui_dry_run("测试话题", "1003", "群聊", "", "qq")
+        self.assertFalse(silenced["triggered"])
+        self.assertIn("话题静默", silenced["reason"])
+        self.plugin.set_plugin_config(make_config(enabled=False).model_dump())
+        await self.plugin.on_load()
+        disabled = await self.plugin.webui_dry_run("测试话题", "1004", "群聊", "", "qq")
+        self.assertFalse(disabled["triggered"])
+        self.assertIn("未启用", disabled["reason"])
+        self.assertEqual(self.send.calls, [])
+
+    async def test_dry_run_without_session_reports_no_reply(self):
+        with patch("plugin.random.random", return_value=0.0):
+            result = await self.plugin.webui_dry_run("这是测试话题")
+        self.assertTrue(result["triggered"])
+        self.assertFalse(result["will_send_reply"])
+        self.assertIn("不会发送固定回复", result["reason"])
+        self.assertIn("不会发送", result["summary"])
+        self.assertEqual(self.send.calls, [])
+
+    async def test_dry_run_input_validation_and_session_silence(self):
+        empty = await self.plugin.webui_dry_run("   ", "1001", "群聊", "", "qq")
+        self.assertFalse(empty["triggered"])
+        self.assertIn("消息为空", empty["reason"])
+        bad_sender = await self.plugin.webui_dry_run("测试话题", "abc", "群聊", "", "qq")
+        self.assertIn("数字", bad_sender["reason"])
+        bad_type = await self.plugin.webui_dry_run("测试话题", "1001", "频道", "", "qq")
+        self.assertIn("会话类型", bad_type["reason"])
+        key = self.plugin._silence_key("session", "qq", "g9", "g9", "1005")
+        self.plugin._silences[key] = {
+            "user_id": "1005",
+            "platform": "qq",
+            "scope": "session",
+            "until": time.time() + 600,
+        }
+        silent = await self.plugin.webui_dry_run("测试话题", "1005", "群聊", "g9", "qq")
+        self.assertIn("话题静默", silent["reason"])
+        self.assertFalse(silent["triggered"])
+        with patch("plugin.random.random", return_value=0.0):
+            not_silent = await self.plugin.webui_dry_run("测试话题", "1005", "群聊", "", "qq")
+        self.assertTrue(not_silent["triggered"])
+        cfg = make_config(
+            rules=[
+                {
+                    "id": "p",
+                    "name": "仅私聊",
+                    "enabled": True,
+                    "keywords": ["词"],
+                    "regexes": [],
+                    "reply_text": "私聊回复",
+                    "trigger_probability_percent": 100,
+                    "scope_chat_types": ["私聊"],
+                }
+            ]
+        )
+        self.plugin.set_plugin_config(cfg.model_dump())
+        await self.plugin.on_load()
+        with patch("plugin.random.random", return_value=0.0):
+            skipped = await self.plugin.webui_dry_run("词", "1006", "群聊", "", "qq")
+            hit = await self.plugin.webui_dry_run("词", "1006", "私聊", "", "qq")
+        self.assertFalse(skipped["triggered"])
+        self.assertEqual(skipped["steps"], [])
+        self.assertTrue(hit["triggered"])
+        self.assertEqual(self.send.calls, [])
+    def test_dry_run_page_declaration(self):
+        declaration = json.loads((PLUGIN_ROOT / "webui.json").read_text(encoding="utf-8"))
+        page = next(item for item in declaration["pages"] if item["id"] == "dry-run")
+        self.assertEqual(page["mode"], "declarative")
+        self.assertEqual(page["queries"]["result"]["api"], "webui_dry_run_result")
+        run = page["actions"]["run"]
+        self.assertEqual(run["api"], "webui_dry_run")
+        self.assertNotIn("arguments", run)
+        self.assertEqual(set(run["parameters"]), {"text", "sender_id", "chat_type", "session_id", "platform"})
+        input_names = set()
+        stack = list(page["content"])
+        while stack:
+            node = stack.pop()
+            if node.get("type") in {"input", "select"}:
+                input_names.add(node["name"])
+            stack.extend(node.get("children", []))
+        self.assertEqual(input_names, set(run["parameters"]))
     def _write_image(self, name="图片.png", data=PNG_BYTES):
         path = self.media_dir / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -359,7 +577,7 @@ class TopicSilenceTests(unittest.IsolatedAsyncioTestCase):
         restarted.set_plugin_config(make_config().model_dump())
         await restarted.on_load()
         self.send.calls.clear()
-        with patch.object(restarted, "_match_rule") as match:
+        with patch.object(restarted, "_match_rules") as match:
             for uid in ("1001", "2002"):
                 result = await restarted.filter_message(make_message(user_id=uid))
                 self.assertEqual(result["action"], "abort")
@@ -493,11 +711,15 @@ class TopicSilenceTests(unittest.IsolatedAsyncioTestCase):
             "reply_image_files": "固定回复图片文件",
             "reply_image_base64": "图片 Base64",
             "trigger_probability_percent": "触发概率（%）",
+            "continue_on_probability_miss": "概率未命中后继续匹配后续规则",
             "silence_seconds": "静默时长（秒）",
         }
         for field_name, label in expected_short_labels.items():
             self.assertEqual(fields[field_name]["label"], label)
             self.assertEqual(fields[field_name].get("hint_display"), "popover")
+        switch = fields["continue_on_probability_miss"]
+        self.assertIs(switch["default"], False)
+        self.assertTrue(switch["hint"])
         for numeric_field in ("trigger_probability_percent", "silence_seconds"):
             self.assertNotIn("min", fields[numeric_field])
             self.assertNotIn("max", fields[numeric_field])
@@ -543,6 +765,91 @@ class TopicSilenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result)
         self.assertEqual(self.send.calls, [])
         self.assertEqual(self.plugin._silences, {})
+
+    def test_old_rule_defaults_to_stop_on_probability_miss(self):
+        self.assertIs(make_config().rules[0].continue_on_probability_miss, False)
+
+    async def test_match_rule_returns_first_match_or_none(self):
+        rules = [
+            {"id": "first", "enabled": True, "keywords": ["测试"], "reply_text": "一"},
+            {"id": "second", "enabled": True, "keywords": ["话题"], "reply_text": "二"},
+        ]
+        self.plugin.set_plugin_config(make_config(rules=rules).model_dump())
+        await self.plugin.on_config_update("self", {}, "0.1.0")
+        self.assertEqual(self.plugin._match_rule("测试话题", "群聊").rule.id, "first")
+        self.assertIsNone(self.plugin._match_rule("普通聊天", "群聊"))
+        self.assertIsNone(self.plugin._match_rule("", "群聊"))
+
+    async def test_quiet_user_skips_probability_roll(self):
+        await self._quiet("add 2002 5")
+        with patch("plugin.random.random") as roll:
+            result = await self.plugin.filter_message(make_message(text="测试话题", user_id="2002"))
+        self.assertEqual(result["custom_result"]["reason"], "quiet_users_active")
+        roll.assert_not_called()
+
+    async def _check_probability_chain(self, overrides, draws, winner=None):
+        rules = [
+            {
+                "id": f"r{i}", "enabled": True, "keywords": ["测试话题"],
+                "reply_text": f"回复{i}", "silence_seconds": 60 * i,
+                **options,
+            }
+            for i, options in enumerate(overrides, 1)
+        ]
+        self.plugin.set_plugin_config(make_config(rules=rules).model_dump())
+        await self.plugin.on_config_update("self", {}, "0.1.0")
+        with patch("plugin.random.random", side_effect=draws) as roll:
+            result = await self.plugin.filter_message(make_message())
+        self.assertEqual(roll.call_count, len(draws))
+        if winner is None:
+            self.assertIsNone(result)
+            self.assertEqual(self.send.calls, [])
+            self.assertEqual(self.plugin._silences, {})
+            self.assertEqual(self.plugin._handled_events, {})
+            self.assertEqual(self.plugin._audit_events, [])
+            self.assertEqual(self.plugin._trigger_times, [])
+            return
+        self.assertEqual(result["action"], "abort")
+        self.assertEqual([call[0] for call in self.send.calls], [f"回复{winner}"])
+        self.assertEqual(len(self.plugin._handled_events), 1)
+        entry, = self.plugin._silences.values()
+        self.assertEqual(entry["rule_id"], f"r{winner}")
+        self.assertAlmostEqual(entry["until"] - time.time(), 60 * winner, delta=5)
+
+    async def test_probability_continue_stops_at_first_trigger(self):
+        await self._check_probability_chain([
+            {"trigger_probability_percent": 0, "continue_on_probability_miss": True},
+            {"trigger_probability_percent": 100, "continue_on_probability_miss": True},
+            {},
+        ], [0.0, 0.999], winner=2)
+
+    async def test_probability_continue_skips_ineligible_rules(self):
+        await self._check_probability_chain([
+            {"trigger_probability_percent": 0, "continue_on_probability_miss": True},
+            {"keywords": ["别的话题"]},
+            {"enabled": False},
+            {"scope_chat_types": ["私聊"]},
+            {"keywords": [], "regexes": ["测试.*题"]},
+        ], [0.1, 0.2], winner=5)
+
+    async def test_probability_continue_no_later_match(self):
+        await self._check_probability_chain([
+            {"trigger_probability_percent": 0, "continue_on_probability_miss": True},
+            {"keywords": ["别的话题"]},
+        ], [0.1])
+
+    async def test_probability_continue_stops_at_later_closed_switch(self):
+        await self._check_probability_chain([
+            {"trigger_probability_percent": 0, "continue_on_probability_miss": True},
+            {"trigger_probability_percent": 50, "continue_on_probability_miss": False},
+            {},
+        ], [0.1, 0.5])
+
+    async def test_probability_continue_all_miss_once(self):
+        await self._check_probability_chain([
+            {"trigger_probability_percent": 50, "continue_on_probability_miss": True, "regexes": ["测试"]},
+            {"trigger_probability_percent": 75, "continue_on_probability_miss": True},
+        ], [0.5, 0.75])
 
     async def test_probability_100_triggers(self):
         with patch("plugin.random.random", return_value=0.999):
@@ -962,7 +1269,16 @@ class TopicSilenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("image", types)
         components = tsg.TopicSilenceGuard().get_components()
         apis = {str(item.get("name")) for item in components if str(item.get("type", "")).upper() == "API"}
-        self.assertEqual(apis, {"webui_silence_list", "webui_silence_audit", "webui_silence_unmute"})
+        self.assertEqual(
+            apis,
+            {
+                "webui_silence_list",
+                "webui_silence_audit",
+                "webui_silence_unmute",
+                "webui_dry_run",
+                "webui_dry_run_result",
+            },
+        )
         manifest = json.loads((PLUGIN_ROOT / "_manifest.json").read_text(encoding="utf-8"))
         self.assertNotIn("chat.get_avatar", manifest["capabilities"])
 

@@ -281,6 +281,127 @@
           ]
         }
       ]
+    },
+    {
+      "id": "dry-run",
+      "title": "试运行",
+      "description": "输入一条消息，预览会命中哪条规则、概率有没有中、会不会发固定回复和静默多久。试运行只读：不发送消息，也不写入状态。",
+      "icon": "settings",
+      "mode": "declarative",
+      "queries": {
+        "result": {
+          "api": "webui_dry_run_result",
+          "version": "1"
+        }
+      },
+      "actions": {
+        "run": {
+          "api": "webui_dry_run",
+          "version": "1",
+          "parameters": {
+            "text": {
+              "type": "string",
+              "required": true,
+              "max_length": 4000
+            },
+            "sender_id": {
+              "type": "string",
+              "required": false,
+              "max_length": 32
+            },
+            "chat_type": {
+              "type": "string",
+              "required": true,
+              "choices": [
+                "群聊",
+                "私聊"
+              ]
+            },
+            "session_id": {
+              "type": "string",
+              "required": false,
+              "max_length": 128
+            },
+            "platform": {
+              "type": "string",
+              "required": false,
+              "max_length": 64
+            }
+          }
+        }
+      },
+      "content": [
+        {
+          "type": "card",
+          "label": "输入一条消息",
+          "children": [
+            {
+              "type": "input",
+              "name": "text",
+              "label": "消息文本（必填）",
+              "value": ""
+            },
+            {
+              "type": "grid",
+              "columns": 2,
+              "children": [
+                {
+                  "type": "input",
+                  "name": "sender_id",
+                  "label": "发送者 QQ（可选）",
+                  "value": "10001"
+                },
+                {
+                  "type": "select",
+                  "name": "chat_type",
+                  "label": "会话类型",
+                  "value": "群聊",
+                  "options": [
+                    {
+                      "label": "群聊",
+                      "value": "群聊"
+                    },
+                    {
+                      "label": "私聊",
+                      "value": "私聊"
+                    }
+                  ]
+                },
+                {
+                  "type": "input",
+                  "name": "session_id",
+                  "label": "会话/群号（可选）",
+                  "value": ""
+                },
+                {
+                  "type": "input",
+                  "name": "platform",
+                  "label": "平台（可选）",
+                  "value": "qq"
+                }
+              ]
+            },
+            {
+              "type": "button",
+              "label": "试运行",
+              "action": "run"
+            }
+          ]
+        },
+        {
+          "type": "card",
+          "label": "试运行结果（最近一次）",
+          "children": [
+            {
+              "type": "text",
+              "value": {
+                "source": "result",
+                "field": "summary"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
