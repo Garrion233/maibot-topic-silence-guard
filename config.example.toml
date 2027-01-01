@@ -26,4 +26,6 @@ reply_text = "这个话题先停一下。"
 reply_image_files = ["不太喵.jpg"]
 reply_image_base64 = []
 trigger_probability_percent = 100
+# 概率未命中时默认停止匹配，开启后只往下试，触发即停
+continue_on_probability_miss = false
 silence_seconds = 600
